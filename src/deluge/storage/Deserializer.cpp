@@ -63,6 +63,7 @@ void XMLDeserializer::reset() {
 
 	tagDepthFile = 0;
 	tagDepthCaller = 0;
+	inlineChildDepth = 0;
 
 	xmlArea = BETWEEN_TAGS;
 }
@@ -142,14 +143,43 @@ char const* XMLDeserializer::readNextAttributeName() {
 		case '/':
 			tagDepthFile--;
 			skipUntilChar('>');
+			if (inlineChildDepth && tagDepthFile < inlineChildDepth) {
+				// The end of a child tag that sat inside its parent's opening tag (see '<' below). The parent's
+				// opening tag carries on, so go back to reading the parent's attributes rather than its children.
+				inlineChildDepth = 0;
+				xmlArea = IN_TAG_PAST_NAME;
+				goto noMoreAttributes;
+			}
 			// No break
 
 		case '>':
 			xmlArea = BETWEEN_TAGS;
-			// No break
-
-		case '<': // This is an error - there definitely shouldn't be a '<' inside a tag! TODO: make way to return error
 			goto noMoreAttributes;
+
+		case '<': {
+			// There shouldn't be a '<' inside a tag. Kit rows saved by Rudement firmware from Aug 10 to Nov 3 2026
+			// have one, though: a self-closing <midiFx ... /> written in the middle of the row's opening tag,
+			// before the row's own attributes (Drum::writeDrumChildTagsToFile() has the story). Giving up on the
+			// tag here dropped those attributes - a MIDI row's channel and note, for one. So read the stray tag as
+			// a child of this one, then come back for the rest of this tag's attributes when it closes ('/' above).
+			// One level only, and never for "</", which can't be recovered.
+			char nextChar;
+			if (!inlineChildDepth && readChar(&nextChar)) {
+				fileReadBufferCurrentPos--; // Put it back - readTagName() wants it. Same trick as doReadName below
+				if (nextChar != '/' && nextChar != '>' && nextChar != '<') {
+					inlineChildDepth = tagDepthFile + 1;
+					xmlArea = IN_TAG_NAME;
+					char const* childName = readTagName();
+					if (xmlArea == BETWEEN_TAGS) {
+						// "<name>" or "<name/>": not the self-closing form this recovery is for. readTagName() has
+						// already left the parser between tags, as the old code would have.
+						inlineChildDepth = 0;
+					}
+					return childName;
+				}
+			}
+			goto noMoreAttributes;
+		}
 
 		default:
 			goto doReadName;

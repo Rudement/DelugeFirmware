@@ -1395,6 +1395,51 @@ void InstrumentClip::toggleNoteRowMute(ModelStackWithNoteRow* modelStack) {
 	                                     playbackHandler.isEitherClockActive() && modelStack->song->isClipActive(this));
 }
 
+void InstrumentClip::toggleNoteRowSolo(ModelStackWithNoteRow* modelStack) {
+	NoteRow* target = modelStack->getNoteRow();
+	bool targetWasSilent = target->isSilent();
+	target->soloing = !target->soloing;
+	refreshNoteRowSolo(modelStack->toWithTimelineCounter(), target, targetWasSilent);
+}
+
+// Recomputes every row's soloSilenced from the rows' soloing flags, and stops or resumes any row whose
+// audibility changed. Also the recovery path if a soloing row was deleted out from under the others.
+void InstrumentClip::refreshNoteRowSolo(ModelStackWithTimelineCounter* modelStack, NoteRow* changedRow,
+                                        bool changedRowWasSilent) {
+	bool anySoloing = false;
+	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
+		if (noteRows.getElement(i)->soloing) {
+			anySoloing = true;
+			break;
+		}
+	}
+
+	bool playing = playbackHandler.isEitherClockActive() && modelStack->song->isClipActive(this);
+	bool anyResumed = false;
+
+	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
+		NoteRow* row = noteRows.getElement(i);
+		bool wasSilent = (row == changedRow) ? changedRowWasSilent : row->isSilent();
+		row->soloSilenced = anySoloing && !row->soloing;
+		bool nowSilent = row->isSilent();
+		if (!playing || wasSilent == nowSilent) {
+			continue;
+		}
+		ModelStackWithNoteRow* modelStackWithNoteRow = modelStack->addNoteRow(getNoteRowId(row, i), row);
+		if (nowSilent) {
+			row->stopCurrentlyPlayingNote(modelStackWithNoteRow);
+		}
+		else {
+			row->resumePlayback(modelStackWithNoteRow, true);
+			anyResumed = true;
+		}
+	}
+
+	if (anyResumed) {
+		expectEvent();
+	}
+}
+
 // May set noteRow to NULL, of course.
 ModelStackWithNoteRow* InstrumentClip::getNoteRowOnScreen(int32_t yDisplay, ModelStackWithTimelineCounter* modelStack) {
 	int32_t noteRowIndex;
@@ -1574,7 +1619,7 @@ ModelStackWithNoteRow* InstrumentClip::getOrCreateNoteRowForYNote(int32_t yNote,
 void InstrumentClip::resumePlayback(ModelStackWithTimelineCounter* modelStack, bool mayMakeSound) {
 	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
 		NoteRow* thisNoteRow = noteRows.getElement(i);
-		if (!thisNoteRow->muted) {
+		if (!thisNoteRow->isSilent()) {
 			int32_t noteRowId = getNoteRowId(thisNoteRow, i);
 			ModelStackWithNoteRow* modelStackWithNoteRow = modelStack->addNoteRow(noteRowId, thisNoteRow);
 			thisNoteRow->resumePlayback(modelStackWithNoteRow, mayMakeSound);
@@ -3248,6 +3293,7 @@ someError:
 				}
 			}
 			reader.match('}'); // End midiFx value object.
+			reader.exitTag("midiFx"); // Keeps caller and file depth in step - see Drum::readDrumTagFromFile()
 			midiFxSettings.finishReading();
 		}
 
@@ -4027,6 +4073,9 @@ void InstrumentClip::deleteNoteRow(ModelStackWithTimelineCounter* modelStack, in
 
 	noteRow->setDrum(nullptr, (Kit*)output, modelStackWithNoteRow);
 	noteRows.deleteNoteRowAtIndex(noteRowIndex);
+
+	// If the deleted row was the one soloing, the rest must not stay silenced with no way back
+	refreshNoteRowSolo(modelStack);
 }
 
 void InstrumentClip::stopAllNotesForMIDIOrCV(ModelStackWithTimelineCounter* modelStack) {

@@ -144,6 +144,13 @@ public:
 
 	int16_t y; // This has to be at the top
 	bool muted;
+	// Kit row solo (Rudement). Transient - never saved, so a song's own mutes are untouched by soloing.
+	// soloSilenced is kept current by InstrumentClip::refreshNoteRowSolo(): true while another row soloes.
+	bool soloing;
+	bool soloSilenced;
+	// Whether the sequencer should keep this row quiet. A soloing row always plays (like a soloed clip
+	// plays even if it was stopped); otherwise its own mute, or another row's solo, silences it.
+	bool isSilent() const { return soloing ? false : (muted || soloSilenced); }
 	bool mutedBeforeStemExport; // Used by stem export to restore previous state
 	bool exportStem;            // Used by stem export to flag if this note row should be exported
 

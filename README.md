@@ -10,7 +10,7 @@ features. Almost every addition has its own On/Off switch under
 - **Sound:** Bouls (Mutable Instruments Plaits oscillator), Wisps (Mutable Instruments Clouds texture effect),
   Four-Band EQ, Delay & Reverb Filters, Sear, Gristleator
 - **Song and grid:** Grid Column Reorder, Track Edit, Altered-Note Shading
-- **Instruments and kits:** Kit Split, Chroma
+- **Instruments and kits:** Kit Split, kit row solo, Chroma
 - **MIDI and sequencing:** MIDI FX (MIDI Delay, Strum, Spread, Spice & Dice, Stochastic, Harmonize, Generate), Groove
 - **Live performance:** Temp Hold, Morph, Loop Remix, Scene Capture, MIDI Follow Grid Hold-to-Lock
 - **System:** OLED Visualizer, USB Audio (8 out / 4 in), SETTINGS > CPU load page

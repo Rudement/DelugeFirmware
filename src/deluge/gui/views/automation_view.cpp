@@ -2134,6 +2134,13 @@ ActionResult AutomationView::handleMutePadAction(ModelStackWithTimelineCounter* 
 		if (currentUIMode == UI_MODE_MIDI_LEARN) [[unlikely]] {
 			return instrumentClipView.commandLearnMutePad(y, velocity);
 		}
+		// Kit row solo: hold <> and press a mute pad, as in the clip view.
+		else if (outputType == OutputType::KIT && Buttons::isButtonPressed(deluge::hid::button::X_ENC)
+		         && !isUIModeActive(UI_MODE_AUDITIONING) && !isUIModeActive(UI_MODE_NOTES_PRESSED)) {
+			if (velocity) {
+				instrumentClipView.soloPadPress(y);
+			}
+		}
 		else if (isUIModeWithinRange(mutePadActionUIModes) && velocity) {
 			if (inAutomationEditor()) {
 				ModelStackWithNoteRow* modelStackWithNoteRow =

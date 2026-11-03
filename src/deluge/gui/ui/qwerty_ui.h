@@ -42,6 +42,7 @@ protected:
 	virtual bool predictExtendedText() { return true; } // Returns whether we're allowed that new character.
 	void drawKeys();
 	virtual void processBackspace(); // May be called in card routine
+	static void clampEditPos();
 	virtual void enterKeyPress() = 0;
 
 	// This may be called in card routine so long as either !currentFileExists (which is always the case in a

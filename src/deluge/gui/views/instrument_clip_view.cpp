@@ -2038,6 +2038,16 @@ doRegularEditPadActionProbably:
 		else if (isUIModeActive(UI_MODE_HOLDING_SONG_BUTTON)) {
 			return commandActivateSongMacro(y, velocity);
 		}
+		// Kit row solo: hold the horizontal (<>) encoder and press a row's mute pad - the same gesture that
+		// solos a clip in Song view. This combination did nothing in a kit before.
+		// Read the button itself rather than the UI mode: other modes can be set alongside it while playing.
+		else if (getCurrentOutputType() == OutputType::KIT
+		         && Buttons::isButtonPressed(deluge::hid::button::X_ENC) && !isUIModeActive(UI_MODE_AUDITIONING)
+		         && !isUIModeActive(UI_MODE_NOTES_PRESSED)) {
+			if (velocity) {
+				soloPadPress(y);
+			}
+		}
 		else if (getCurrentOutputType() == OutputType::KIT && lastAuditionedYDisplay == y
 		         && isUIModeActive(UI_MODE_AUDITIONING) && getNumNoteRowsAuditioning() == 1) {
 			if (velocity != 0) {
@@ -4478,6 +4488,16 @@ fail:
 
 	NoteRow* noteRow = modelStackWithNoteRow->getNoteRow();
 
+	// Kit row solo: a plain mute press on a soloing row un-solos it, as a status press does to a soloed clip
+	if (clip->output->type == OutputType::KIT && noteRow->soloing) {
+		clip->toggleNoteRowSolo(modelStackWithNoteRow);
+		if (!wasStuttering && !inNoteEditor) {
+			setSelectedDrum(noteRow->drum);
+		}
+		uiNeedsRendering(getRootUI(), 0xFFFFFFFF, 0xFFFFFFFF);
+		return;
+	}
+
 	clip->toggleNoteRowMute(modelStackWithNoteRow);
 
 	if (!wasStuttering && !inNoteEditor && clip->output->type == OutputType::KIT) {
@@ -4486,6 +4506,24 @@ fail:
 
 	// getRootUI() in case called from automation view
 	uiNeedsRendering(getRootUI(), 0, 1 << yDisplay);
+}
+
+// Kit row solo: toggle the solo on the row at yDisplay. Several rows can solo at once; the last one
+// un-soloed brings every row back to its own mute state, which soloing never touched.
+void InstrumentClipView::soloPadPress(uint8_t yDisplay) {
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithTimelineCounter* modelStack = currentSong->setupModelStackWithCurrentClip(modelStackMemory);
+	InstrumentClip* clip = (InstrumentClip*)modelStack->getTimelineCounter();
+
+	ModelStackWithNoteRow* modelStackWithNoteRow = clip->getNoteRowOnScreen(yDisplay, modelStack);
+	if (modelStackWithNoteRow->getNoteRowAllowNull() == nullptr) {
+		return; // Empty slot - nothing to solo
+	}
+
+	clip->toggleNoteRowSolo(modelStackWithNoteRow);
+
+	// getRootUI() in case called from automation view. Every row's mute pad and play-head may have changed.
+	uiNeedsRendering(getRootUI(), 0xFFFFFFFF, 0xFFFFFFFF);
 }
 
 NoteRow* InstrumentClipView::getOrCreateEmptyNoteRowForKit(ModelStackWithTimelineCounter* modelStack, int32_t yDisplay,
@@ -6415,6 +6453,11 @@ void InstrumentClipView::drawMuteSquare(NoteRow* thisNoteRow, RGB thisImage[], u
 		thisColour = colours::midi_command;
 	}
 
+	// Kit row solo: a soloing row's mute pad shows the Song view solo colour
+	else if (thisNoteRow != nullptr && thisNoteRow->soloing) {
+		thisColour = menu_item::soloColourMenu.getRGB();
+	}
+
 	else if (thisNoteRow == nullptr || !thisNoteRow->muted) {
 		if (thisNoteRow == nullptr && getCurrentOutputType() == OutputType::KIT) {
 			thisColour = colours::black;
@@ -6425,6 +6468,11 @@ void InstrumentClipView::drawMuteSquare(NoteRow* thisNoteRow, RGB thisImage[], u
 	}
 	else {
 		thisColour = menu_item::mutedColourMenu.getRGB();
+	}
+
+	// Kit row solo: rows kept quiet by another row's solo show their own mute colour, dimmed
+	if (thisNoteRow != nullptr && !thisNoteRow->soloing && thisNoteRow->soloSilenced) {
+		thisColour = thisColour.dim();
 	}
 
 	// If user assigning MIDI controls and has this Clip selected, flash to half brightness
@@ -7649,7 +7697,7 @@ void InstrumentClipView::graphicsRoutine() {
 		if (!inNoteEditor) {
 			noteRow = clip->getNoteRowOnScreen(yDisplay, currentSong, &noteRowIndex);
 		}
-		colours[yDisplay] = (noteRow && noteRow->muted) ? 1 : nonMutedColour;
+		colours[yDisplay] = (noteRow && noteRow->isSilent()) ? 1 : nonMutedColour;
 
 		if (!reallyNoTickSquare) {
 			if (noteRow && noteRow->hasIndependentPlayPos()) {

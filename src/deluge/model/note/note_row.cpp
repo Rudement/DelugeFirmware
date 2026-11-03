@@ -187,6 +187,8 @@ int32_t grooveAdjustedPos(const NoteRow& row, ModelStackWithNoteRow* modelStack,
 NoteRow::NoteRow(int16_t newY) {
 	y = newY;
 	muted = false;
+	soloing = false;
+	soloSilenced = false;
 	colourOffset = random(71);
 	drum = nullptr;
 	firstOldDrumName = nullptr;
@@ -555,7 +557,7 @@ addNewNote:
 			                                  newNote, ExistenceChangeType::CREATE);
 		}
 
-		if (clipCurrentlyPlaying && !muted) {
+		if (clipCurrentlyPlaying && !isSilent()) {
 			((InstrumentClip*)modelStack->getTimelineCounter())->expectEvent();
 
 			if ((runtimeFeatureSettings.get(RuntimeFeatureSettingType::CatchNotes) == RuntimeFeatureStateToggle::On)) {
@@ -2382,7 +2384,7 @@ int32_t NoteRow::processCurrentPos(ModelStackWithNoteRow* modelStack, int32_t ti
 		ignoreNoteOnsBefore_ = 0;
 	}
 
-	if (muted || remix.silent) {
+	if (isSilent() || remix.silent) {
 noFurtherNotes:
 		// If this NoteRow has independent length set, make sure we come back at its end. Otherwise, the Clip
 		// handles this.
@@ -3597,11 +3599,13 @@ next:
 }
 
 void NoteRow::toggleMute(ModelStackWithNoteRow* modelStack, bool clipIsActiveAndPlaybackIsOn) {
+	bool wasSilent = isSilent();
 	muted = !muted;
 
-	if (clipIsActiveAndPlaybackIsOn) {
+	// While a kit row solo is active, a mute change may not change what is heard - only act if it does
+	if (clipIsActiveAndPlaybackIsOn && wasSilent != isSilent()) {
 		// If we just muted it, make sure we're not playing a note
-		if (muted) {
+		if (isSilent()) {
 			stopCurrentlyPlayingNote(modelStack);
 		}
 
@@ -3678,7 +3682,7 @@ bool NoteRow::hasNoNotes() {
 }
 
 bool NoteRow::noteRowMayMakeSound(bool clipMayMakeSound) {
-	return clipMayMakeSound && !muted;
+	return clipMayMakeSound && !isSilent();
 }
 
 uint32_t NoteRow::getNumNotes() {
@@ -4809,16 +4813,16 @@ Error NoteRow::appendNoteRow(ModelStackWithNoteRow* thisModelStack, ModelStackWi
 void NoteRow::resumeOriginalNoteRowFromThisClone(ModelStackWithNoteRow* modelStackOriginal,
                                                  ModelStackWithNoteRow* modelStackClone) {
 
-	bool wasSounding = (!muted && sequenced);
+	bool wasSounding = (!isSilent() && sequenced);
 
 	NoteRow* originalNoteRow =
 	    modelStackOriginal->getNoteRowAllowNull(); // It might be NULL - we'll check for that below.
 
-	if (originalNoteRow && !originalNoteRow->muted) {
+	if (originalNoteRow && !originalNoteRow->isSilent()) {
 		originalNoteRow->silentlyResumePlayback(modelStackOriginal);
 	}
 
-	bool stillSounding = (originalNoteRow && !originalNoteRow->muted && originalNoteRow->sequenced);
+	bool stillSounding = (originalNoteRow && !originalNoteRow->isSilent() && originalNoteRow->sequenced);
 
 	bool shouldSoundNoteOffNow = (wasSounding && !stillSounding);
 
@@ -4998,7 +5002,7 @@ void NoteRow::setSequenceDirectionMode(ModelStackWithNoteRow* modelStack, Sequen
 		if (reversedBefore != modelStack->isCurrentlyPlayingReversed()) {
 			lastProcessedPosIfIndependent =
 			    modelStack->getLoopLength() - lastProcessedPosIfIndependent; // Again, might have no effect.
-			if (!muted && playbackHandler.isEitherClockActive()
+			if (!isSilent() && playbackHandler.isEitherClockActive()
 			    && modelStack->song->isClipActive((Clip*)modelStack->getTimelineCounter())) {
 				resumePlayback(modelStack, true);
 			}

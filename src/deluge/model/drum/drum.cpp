@@ -76,12 +76,22 @@ void Drum::flushMidiFx() {
 }
 
 void Drum::writeDrumTagsToFile(Serializer& writer) {
-	// Called by subclasses to handle all the shared tags (except for MIDI commands).
+	// Called by subclasses, while the drum's own opening tag is still open, for the shared attributes.
+	// Attributes only: a child tag written here would land inside the opening tag (see below).
 	writer.writeAttribute("name", drumName.c_str());
+}
 
-	// Its own tag, matching the melodic side. Both drum types reach this, which is why MIDI FX
-	// persistence for kits lives here rather than being threaded through Sound::writeToFile -
-	// that would have meant a signature change on the read path too, for no gain.
+void Drum::writeDrumChildTagsToFile(Serializer& writer) {
+	// Called by subclasses AFTER their opening tag has been ended, for the shared child tags (except
+	// for MIDI commands).
+	//
+	// MIDI FX gets its own tag, matching the melodic side. Until Nov 2026 this was written from
+	// writeDrumTagsToFile(), i.e. in the middle of the drum's opening tag, before the drum's own
+	// attributes: <midiOutput name="BD" <midiFx ... /> channel="12" note="36">. The XML reader gave up on
+	// the tag at that '<', so a reloaded kit row lost every attribute after it - a MIDI row's channel and
+	// note, a gate row's channel, a sound row's mode/polyphony/voice priority/transpose/path/max voices -
+	// and the MIDI FX settings themselves. XMLDeserializer::readNextAttributeName() reads those files
+	// back in full; this is the writer side.
 	writer.writeOpeningTagBeginning("midiFx");
 	midiFxSettings.writeCommonParamsToFile(writer);
 	writer.closeTag();
@@ -115,6 +125,11 @@ bool Drum::readDrumTagFromFile(Deserializer& reader, char const* tagName) {
 			}
 		}
 		reader.match('}'); // End midiFx value object.
+		// Close the tag, as for midiInput above. The loop ends on the tag's "/>", which leaves the parser's caller
+		// depth one level deeper than the file depth; whatever is read next is then read out of step. The arpeggiator
+		// that follows starts with "mode", which current firmware skips without reading its value - and with the depths
+		// out of step that skip did nothing, the parser gave up on the file, and a kit loaded only its first row.
+		reader.exitTag("midiFx");
 		midiFxSettings.finishReading();
 	}
 	else {

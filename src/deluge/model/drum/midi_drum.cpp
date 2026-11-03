@@ -101,6 +101,7 @@ void MIDIDrum::writeToFile(Serializer& writer, bool savingSong, ParamManager* pa
 	writer.writeAttribute("channel", channel, false);
 	writer.writeAttribute("note", note, false);
 	writer.writeOpeningTagEnd();
+	writeDrumChildTagsToFile(writer);
 
 	NonAudioDrum::writeArpeggiatorToFile(writer);
 

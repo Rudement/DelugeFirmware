@@ -182,11 +182,14 @@ void HorizontalMenu::renderPageCounters(const Paging& paging) {
 
 	oled_canvas::Canvas& image = OLED::main;
 	constexpr int32_t y = 1 + OLED_MAIN_TOPMOST_PIXEL;
-	int32_t x = OLED_MAIN_WIDTH_PIXELS - kTextSpacingX - 1;
+	// Rudement: sized from the digit count, so a two-digit count (e.g. 3/11) stays on screen instead of running
+	// off the right edge (this was laid out for counts under 10).
+	DEF_STACK_STRING_BUF(currentPageNum, 4);
+	currentPageNum.appendInt(paging.totalPages);
+	const int32_t totalDigits = static_cast<int32_t>(currentPageNum.size());
+	int32_t x = OLED_MAIN_WIDTH_PIXELS - totalDigits * kTextSpacingX - 1;
 
 	// Draw total count
-	DEF_STACK_STRING_BUF(currentPageNum, 2);
-	currentPageNum.appendInt(paging.totalPages);
 	image.drawString(currentPageNum.c_str(), x, y, kTextSpacingX, kTextSpacingY);
 	x -= kTextSpacingX - 1;
 
@@ -194,9 +197,10 @@ void HorizontalMenu::renderPageCounters(const Paging& paging) {
 	image.drawLine(x, y + kTextSpacingY - 2, x + 2, y + 1);
 	x -= 6;
 
-	// Draw the current page
+	// Draw the current page, ending where a single digit would end
 	currentPageNum.clear();
 	currentPageNum.appendInt(paging.visiblePageNumber + 1);
+	x -= (static_cast<int32_t>(currentPageNum.size()) - 1) * kTextSpacingX;
 	image.drawString(currentPageNum.c_str(), x, y, kTextSpacingX, kTextSpacingY);
 }
 

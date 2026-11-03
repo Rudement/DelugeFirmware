@@ -251,7 +251,14 @@ const char keyboardChars[][5][11] = {{
                                          {0, 0, ' ', ' ', ' ', ' ', ' ', ' ', 0, 0, 0},
                                      }};
 
+// The cursor can be left past the end of the name when the name changes under it (browsing, a new default
+// name). Typing there trips S004 in String::concatenateAtPos, and backspace there writes past the string.
+void QwertyUI::clampEditPos() {
+	enteredTextEditPos = std::clamp<int32_t>(enteredTextEditPos, 0, enteredText.getLength());
+}
+
 ActionResult QwertyUI::padAction(int32_t x, int32_t y, int32_t on) {
+	clampEditPos();
 
 	// Backspace
 	if (y == kQwertyHomeRow + 2 && x >= 14 && x < 16) {
@@ -462,6 +469,7 @@ void QwertyUI::renderFavourites() {
 }
 
 void QwertyUI::processBackspace() {
+	clampEditPos();
 	if (enteredTextEditPos > 0) {
 		enteredTextEditPos--;
 	}

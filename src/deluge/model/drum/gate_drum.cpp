@@ -86,6 +86,7 @@ void GateDrum::writeToFile(Serializer& writer, bool savingSong, ParamManager* pa
 	writeDrumTagsToFile(writer);
 	writer.writeAttribute("channel", channel, false);
 	writer.writeOpeningTagEnd();
+	writeDrumChildTagsToFile(writer);
 
 	NonAudioDrum::writeArpeggiatorToFile(writer);
 

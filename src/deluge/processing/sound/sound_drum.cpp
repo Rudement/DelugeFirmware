@@ -132,7 +132,8 @@ void SoundDrum::writeToFile(Serializer& writer, bool savingSong, ParamManager* p
 	writer.writeOpeningTagBeginning("sound", true);
 	writeDrumTagsToFile(writer);
 
-	Sound::writeToFile(writer, savingSong, paramManager, &arpSettings, path.get());
+	Sound::writeToFile(writer, savingSong, paramManager, &arpSettings, path.get()); // Ends the opening tag
+	writeDrumChildTagsToFile(writer);
 
 	if (savingSong) {
 		Drum::writeMIDICommandsToFile(writer);
