@@ -42,11 +42,11 @@ public:
 	    : Selection(name), FormattedTitle(title_format_str, source_id + 1), sourceId_{source_id} {};
 	void beginSession(MenuItem* navigatedBackwardFrom) override { Selection::beginSession(navigatedBackwardFrom); }
 
-	/// DX7 and Plaits are both source-0-only and unavailable in kits.
-	bool mayUseSourceZeroOnlyTypes() const { return !soundEditor.editingKit() && sourceId_ == 0; }
-	bool mayUseDx() const { return mayUseSourceZeroOnlyTypes(); }
+	/// DX7 and Plaits are both source-0-only. Kits may use DX7 since community v1.3.0 (#5171); Plaits stays
+	/// unavailable in kits.
+	bool mayUseDx() const { return sourceId_ == 0; }
 	bool mayUsePlaits() const {
-		return mayUseSourceZeroOnlyTypes()
+		return !soundEditor.editingKit() && sourceId_ == 0
 		       && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnablePlaitsEngine);
 	}
 
