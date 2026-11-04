@@ -3293,7 +3293,8 @@ someError:
 				}
 			}
 			reader.match('}'); // End midiFx value object.
-			reader.exitTag("midiFx"); // Keeps caller and file depth in step - see Drum::readDrumTagFromFile()
+			// No exitTag("midiFx") here, unlike Drum::readDrumTagFromFile(): this loop already calls
+			// reader.exitTag() after every tag, and a second one walks on past the rest of the clip.
 			midiFxSettings.finishReading();
 		}
 
