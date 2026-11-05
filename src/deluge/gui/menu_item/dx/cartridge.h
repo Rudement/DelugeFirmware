@@ -23,6 +23,8 @@
 
 class DX7Cartridge;
 
+class Kit;
+
 namespace deluge::gui::menu_item {
 
 class DxCartridge final : public MenuItem {
@@ -34,6 +36,7 @@ public:
 	void drawPixelsForOled() override;
 	void readValueAgain() final;
 	void loadPatch();
+	void renameKitRowToPatch(::Kit* kit);
 	void selectEncoderAction(int32_t offset) final;
 	MenuItem* selectButtonPress() final;
 	void drawValue();

@@ -24,8 +24,10 @@
 #include "hid/display/display.h"
 #include "memory/allocate_unique.h"
 #include "memory/sdram_allocator.h"
+#include "model/instrument/kit.h"
 #include "model/song/song.h"
 #include "processing/sound/sound.h"
+#include "processing/sound/sound_drum.h"
 #include "processing/source.h"
 #include "storage/DX7Cartridge.h"
 #include "util/functions.h"
@@ -111,6 +113,46 @@ void DxCartridge::loadPatch() {
 			instrument->name.set(name);
 		}
 	}
+	else if (instrument->type == OutputType::KIT && soundEditor.editingKitRow()) {
+		renameKitRowToPatch(static_cast<Kit*>(instrument));
+	}
+}
+
+// Rudement: a kit row that gets a DX7 patch takes the patch's name, like a synth track does. Without this the row
+// kept the name of whatever was on it before (often an old sample), so it looked as if the patch hadn't loaded.
+// Trailing spaces from the 10-character DX7 name are dropped; if another row already has the name, " 2", " 3"... is
+// added ("E.PIANO 1" -> "E.PIANO 1 2"), using the kit's own numbering.
+void DxCartridge::renameKitRowToPatch(Kit* kit) {
+	Drum* drum = kit->selectedDrum;
+	if (drum == nullptr || drum->type != DrumType::SOUND
+	    || static_cast<Sound*>(static_cast<SoundDrum*>(drum)) != soundEditor.currentSound) {
+		return;
+	}
+	char raw[11];
+	pd->getProgramName(currentValue, raw);
+	raw[10] = 0;
+	int32_t len = strlen(raw);
+	while (len > 0 && raw[len - 1] == ' ') {
+		len--;
+	}
+	raw[len] = 0;
+	if (len == 0) {
+		return;
+	}
+	Drum* other = kit->getDrumFromName(raw);
+	if (other == drum) {
+		return;
+	}
+	if (other == nullptr) {
+		drum->drumName = raw;
+		return;
+	}
+	String unique;
+	if (unique.set(raw) != Error::NONE || unique.concatenate(" ") != Error::NONE
+	    || kit->makeDrumNameUnique(&unique, 2) != Error::NONE) {
+		return;
+	}
+	drum->drumName = unique.get();
 }
 
 void DxCartridge::readValueAgain() {
