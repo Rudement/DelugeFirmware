@@ -370,9 +370,27 @@ public:
 	///
 	/// The drive is still LOCAL_SEAR, so files, menus, MIDI Follow and patch cables are unchanged.
 	/// Each Voice computes its own final LOCAL_SEAR as before (so envelopes, velocity and LFOs on it
-	/// still move it) and reports it here; the Sound uses the HIGHEST this block. Reset to 0 before
-	/// the voices render, so with no voice sounding Sear is bypassed.
-	q31_t searDriveThisBlock = 0;
+	/// still move it) and reports it through reportSearDrive(). Reset before the voices render, so
+	/// with no voice sounding Sear is bypassed.
+	///
+	/// HELD NOTES OUTRANK RELEASE TAILS. The Sound uses the highest drive among voices whose note is
+	/// still held (amp envelope before RELEASE); only when nothing is held does it use the highest of
+	/// the releasing voices. Taking the plain highest let a released note's tail — LFO2 or an
+	/// envelope still high from a long hold — keep the drive up over a freshly struck note whose
+	/// LFO2 had just restarted, until the tail died (reported as "LFO2 doesn't reset until half a
+	/// second after the next note").
+	q31_t searDriveThisBlock = 0; ///< highest drive among held voices this block
+	q31_t searDriveReleasing = 0; ///< highest drive among releasing voices this block
+	bool searAnyVoiceHeld = false;
+	void reportSearDrive(q31_t drive, bool held) {
+		if (held) {
+			searAnyVoiceHeld = true;
+			searDriveThisBlock = std::max(searDriveThisBlock, drive);
+		}
+		else {
+			searDriveReleasing = std::max(searDriveReleasing, drive);
+		}
+	}
 	/// Auto-level detectors and gain. One instance for both channels — L and R must get the same
 	/// gain or the image walks. Lives as long as the Sound, so only its first note is ever cold.
 	deluge::dsp::SearLevel searLevel;

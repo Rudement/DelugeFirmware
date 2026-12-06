@@ -1532,7 +1532,7 @@ skipUnisonPart: {}
 
 		// Sear runs once per Sound on the summed voices (see sound.h). Each voice only reports
 		// its own final drive, so per-voice modulation of it still counts.
-		sound.searDriveThisBlock = std::max(sound.searDriveThisBlock, paramFinalValues[params::LOCAL_SEAR]);
+		sound.reportSearDrive(paramFinalValues[params::LOCAL_SEAR], envelopes[0].state < EnvelopeStage::RELEASE);
 
 		// No clipping
 		if (!sound.clippingAmount) {
@@ -1619,7 +1619,7 @@ skipUnisonPart: {}
 		filterSet.renderLong(oscBuffer, oscBufferEnd, numSamples);
 
 		// Sear runs once per Sound on the summed voices (see sound.h).
-		sound.searDriveThisBlock = std::max(sound.searDriveThisBlock, paramFinalValues[params::LOCAL_SEAR]);
+		sound.reportSearDrive(paramFinalValues[params::LOCAL_SEAR], envelopes[0].state < EnvelopeStage::RELEASE);
 
 		// No clipping
 		if (!sound.clippingAmount) {

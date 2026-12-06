@@ -2605,8 +2605,10 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 		    thisHasFilters
 		    && (paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_HPF_FREQ)
 		        || (hpfFreq != std::numeric_limits<q31_t>::min()) || (hpfMorph > std::numeric_limits<q31_t>::min()));
-		// Each voice raises this to its own final LOCAL_SEAR as it renders. See sound.h.
+		// Each voice reports its own final LOCAL_SEAR as it renders. See sound.h.
 		searDriveThisBlock = 0;
+		searDriveReleasing = 0;
+		searAnyVoiceHeld = false;
 
 		for (auto it = voices_.begin(); it != voices_.end();) {
 			ActiveVoice& voice = *it;
@@ -2666,7 +2668,8 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 			q31_t* const searEnd = searStart + (sound_stereo.size() * 2);
 			const q31_t searTone =
 			    dsp::searToneFromUnpatched(paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_SEAR_TONE));
-			dsp::searProcessStereo(searStart, searEnd, searDriveThisBlock, searTone, searLevel, searChannels.data(),
+			const q31_t searDrive = searAnyVoiceHeld ? searDriveThisBlock : searDriveReleasing;
+			dsp::searProcessStereo(searStart, searEnd, searDrive, searTone, searLevel, searChannels.data(),
 			                       &searToneState[0], &searToneState[1], sear_dry);
 		}
 	}
