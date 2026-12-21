@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "io/midi/midi_out_ledger.h"
+
 #include "definitions_cxx.hpp"
 #include "dsp/sear.hpp"
 #include "model/mod_controllable/mod_controllable_audio.h"
@@ -102,6 +104,9 @@ public:
 	LFO globalLFO1;
 	LFO globalLFO3;
 	LFOConfig lfoConfig[LFO_COUNT];
+	// Rudement (from the LXR-02): per-envelope curve (-50..+50, 0 = stock) and clap-style repeat (0 = off)
+	std::array<int8_t, kNumEnvelopes> envelopeShape{};
+	std::array<uint8_t, kNumEnvelopes> envelopeRepeat{};
 
 	bool invertReversed{}; // Used by the arpeggiator to invert the reverse flag just for the current voice
 
@@ -136,6 +141,22 @@ public:
 	// For sending MIDI notes for SoundDrums
 	uint8_t outputMidiChannel = MIDI_CHANNEL_NONE;
 	uint8_t outputMidiNoteForDrum = MIDI_NOTE_NONE;
+	/// The note a sound's MIDI output sends for noteCode (kit rows offset from their NOTE)
+	int32_t outputMidiNoteFor(int32_t noteCode);
+	/// A sound's MIDI output (SOUND > MIDI > CHANNEL)
+	void sendOutputMidiNote(bool on, int32_t note, int32_t velocity);
+	void sendOutputMidiPolyAT(int32_t note, int32_t value7);
+	/// A MIDI-out note-off for a post-arp note code, sent the way its note-on went out (route, note, channel). Returns
+	/// the note sent. See sound.cpp, review 12.4.
+	int32_t sendOutputMidiNoteOffFor(int32_t noteCode);
+	/// Fix #31: MIDI-out note-offs (SOUND > MIDI > CHANNEL) for the note-offs in `instruction`; the voices aren't touched.
+	void sendMidiOutNoteOffs(ModelStackWithSoundFlags* modelStack, ArpReturnInstruction const& instruction);
+	/// Rudement stop sweep: release this sound's sequenced MIDI-out notes still on (onlyClip == nullptr: any clip's).
+	/// See io/midi/midi_out_ledger.h.
+	void releaseHangingMidiOut(Clip const* onlyClip = nullptr);
+	/// Rudement stop sweep: make the ledger now if SOUND > MIDI > CHANNEL is set (menu / file read), never from the
+	/// audio render.
+	void prepareMidiOutLedger();
 
 	int16_t modulatorTranspose[kNumModulators] = {0, -12};
 	int8_t modulatorCents[kNumModulators] = {0, 0};
@@ -242,6 +263,20 @@ public:
 
 	virtual bool isDrum() { return false; }
 	void setupAsSample(ParamManagerForTimeline* paramManager);
+	/// Elixir Drums' gold-knob layout (on) or the stock one (off). Only knob pairs still on the other
+	/// layout's defaults change, so knobs the user has re-learned stay as they are.
+	void setElixirKnobs(bool on);
+	/// Puts the Elixir gold knobs' params (attack, cutoff, resonance, drive, LFO rate / amount) at the
+	/// patch's own values -- only those still unset, unless `all`. Automated ones are left alone.
+	void seedElixirKnobs(ParamManager& paramManager, bool all);
+	/// Set while reading a sound whose Elixir patch is file format 1 (see dsp/elixir_adapter.h).
+	bool elixirDecayFormat1_ = false;
+	[[nodiscard]] bool isElixir() const { return sources[0].oscType == OscType::ELIXIR; }
+	/// Fix #14 / #29: Elixir ignores note-off (a one-shot), and at Attack or Decay 127 its amp envelope never ends -
+	/// as on the LXR-02, where such a voice holds until it is struck again. This fades out exactly those voices (~23 ms);
+	/// every other Elixir voice rings out like a one-shot sample. With `onlyNoteCode`, only voices of that post-arp
+	/// note. Not an Elixir sound: does nothing.
+	void fadeOutEndlessElixirVoices(int32_t onlyNoteCode = ALL_NOTES_OFF);
 	void recalculateAllVoicePhaseIncrements(ModelStackWithSoundFlags* modelStack);
 	void set_cents(int8_t new_cents);
 	Error loadAllAudioFiles(bool mayActuallyReadFiles);
@@ -449,4 +484,18 @@ private:
 
 	/// @brief Force a voice to release, or speed up its release if it's already releasing
 	void forceReleaseOneActiveVoice();
+
+	/// Rudement stop sweep: the MIDI-out notes this sound has sent and still owes a note-off, allocated on the first
+	/// sequenced MIDI-out note so sounds that never send MIDI pay only for the slot. The slot's constructor is out of
+	/// line on purpose: Sound's alignof is 8 but the allocator only guarantees 4, and an inline initializer here gets
+	/// merged with its neighbours into an 8-aligned NEON store in Sound::Sound - the SEAR4 boot crash of 2026-10-05.
+	/// The pad keeps Sound growing by exactly 16 bytes.
+	struct MidiOutLedgerSlot {
+		[[gnu::noinline]] MidiOutLedgerSlot();
+		[[gnu::noinline]] ~MidiOutLedgerSlot();
+		MidiOutLedger* ledger;
+		uint8_t pad[12];
+	};
+	MidiOutLedgerSlot midiOutLedger_;
+	void recordMidiOutNoteOn(ModelStackWithSoundFlags* modelStack, int32_t noteCodePreArp, int32_t note);
 };

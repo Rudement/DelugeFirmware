@@ -181,6 +181,18 @@ private:
 };
 
 extern MidiEngine midiEngine;
+
+/// Machine relay: CCs that arrive on DIN or USB (from any device but the E16 itself) are passed on to the OXI E16 as SysEx, which its Lua scripts
+/// can read (the E16 doesn't hand plain incoming CCs to scripts), so its rings can follow the machines.
+/// The E16 asks for it with F0 00 21 7B 01 4B 03 [c0-6 c7-13 c14-15] F7 when a machine scene opens (the optional
+/// three 7-bit bytes are a mask of the MIDI channels it wants; without them, all channels); from then on the Deluge sends
+/// F0 00 21 7B 01 4B 02, (channel 0-15, CC, value) x n, F7 - the latest value per channel + CC, at most every
+/// ~50 ms, so a knob sweep doesn't flood it.
+namespace machine_relay {
+void requested(MIDICable& cable, uint16_t channelMask);
+void noteCC(MIDICable& from, uint8_t channel, uint8_t cc, uint8_t value);
+void flush();
+} // namespace machine_relay
 extern bool anythingInUSBOutputBuffer;
 
 extern "C" {

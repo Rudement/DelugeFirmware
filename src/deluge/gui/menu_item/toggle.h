@@ -10,6 +10,8 @@ public:
 	using Value::Value;
 	void beginSession(MenuItem* navigatedBackwardFrom) override;
 	void selectEncoderAction(int32_t offset) override;
+	int32_t knobLayerValue() override { return getValue() ? 127 : 0; }
+	int32_t knobLayerSteps() override { return 1; }
 
 	virtual void drawValue();
 	void drawPixelsForOled();

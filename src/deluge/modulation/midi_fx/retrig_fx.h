@@ -53,6 +53,13 @@ public:
 	/// arpeggiator's records and the note rows, and a hit this effect generated is in neither.
 	bool flush(const MidiFxContext& context, ArpReturnInstruction& instruction) override;
 
+	/// Picks up the output channel of the hit a roll was armed from. The record was copied in
+	/// onNoteEvent, before the hit was sent, so its channel was still MIDI_CHANNEL_NONE; the
+	/// roll's first note-off releases that hit and needs the real one.
+	void onNoteOnDispatched(const ArpNote& note) override;
+	/// While a roll runs it lives on render(); see MidiFx::wantsRender.
+	[[nodiscard]] bool wantsRender() const override { return anyActive(); }
+
 private:
 	/// One note repeating. `note` is owned here, not a pointer into `arpeggiator.notes` — that
 	/// array deletes its elements on release, which is exactly when a repeat is still going.
@@ -60,6 +67,11 @@ private:
 		ArpNote note;
 		uint8_t repeatsLeft;
 		uint8_t velocity;
+		/// Armed from a hit that had not been sent yet. Cleared by onNoteOnDispatched.
+		bool awaitingChannel;
+		/// The division has come round for this voice and it has not retriggered yet - it is
+		/// waiting its turn behind another voice, or for free note-off slots (review 2.5).
+		bool due;
 		bool active;
 	};
 
@@ -81,6 +93,10 @@ private:
 	/// repeat this effect just emitted arrives at its own onNoteEvent one call later. Arming from
 	/// it would start a roll off a roll, filling every voice from one pad hit.
 	[[nodiscard]] bool ownsRecord(const ArpNote* note) const;
+
+	/// Note-offs for every note of `v` (an arp chord step carries up to four) into the instruction's
+	/// free note-off slots. All or nothing: false, writing nothing, when they don't all fit.
+	static bool emitNoteOffs(const Voice& v, ArpReturnInstruction& instruction);
 };
 
 } // namespace deluge::modulation::midi_fx

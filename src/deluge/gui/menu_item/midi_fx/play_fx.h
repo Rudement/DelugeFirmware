@@ -106,10 +106,10 @@ template <typename Fn>
 /// Returns true when the value belongs on the Clip instead - a melodic clip - which the caller
 /// does itself, because only it knows which of the two fields it is writing.
 /// Records a Play FX owner with Temp Hold before it is written.
-inline void playFxTempHoldNoteRow(NoteRow* row) {
+inline void playFxTempHoldNoteRow(InstrumentClip* clip, NoteRow* row) {
 	if (deluge::modulation::temp_hold::TempHold::shouldCapture()) {
 		deluge::modulation::temp_hold::tempHold.beginIfNeeded();
-		deluge::modulation::temp_hold::tempHold.notePlayFxRow(row);
+		deluge::modulation::temp_hold::tempHold.notePlayFxRow(clip, row);
 	}
 }
 
@@ -135,13 +135,13 @@ inline bool playFxWriteRows(Fn&& toRow) {
 	}
 	if (clip->affectEntire) {
 		for (int32_t i = 0; i < clip->noteRows.getNumElements(); i++) {
-			playFxTempHoldNoteRow(clip->noteRows.getElement(i));
+			playFxTempHoldNoteRow(clip, clip->noteRows.getElement(i));
 			toRow(clip->noteRows.getElement(i));
 		}
 		return false;
 	}
 	if (NoteRow* row = playFxSelectedRow(); row != nullptr) {
-		playFxTempHoldNoteRow(row);
+		playFxTempHoldNoteRow(clip, row);
 		toRow(row);
 	}
 	return false;

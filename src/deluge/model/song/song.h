@@ -219,6 +219,7 @@ public:
 
 	int8_t swingAmount;
 	uint8_t swingInterval;
+	int8_t midiClockOutOffsetMs = 0; // Rudement: Clock Out Offset, -99..+99 ms, saved with the song
 
 	Section sections[kMaxNumSections];
 
@@ -295,6 +296,9 @@ public:
 	void writeToFile();
 	void loadAllSamples(bool mayActuallyReadFiles = true);
 	void renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuffer, int32_t sideChainHitPending);
+	/// Song change tails: render this (old, no longer current) song's synth, kit and audio tracks with no
+	/// sequencing, so releases and delays ring out. No master FX, no recorders, no MIDI/CV.
+	void renderTail(std::span<StereoSample> outputBuffer, int32_t* reverbBuffer);
 	bool isYNoteAllowed(int32_t yNote, bool inKeyMode);
 	Clip* syncScalingClip;
 	void setTimePerTimerTick(uint64_t newTimeBig, bool shouldLogAction = false);

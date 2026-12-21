@@ -59,14 +59,16 @@
 #include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
 #include "modulation/morph.h"
+#include "model/song/track_link.h"
+#include "model/instrument/elixir_roll.h"
 #include "modulation/temp_hold.h"
 #include "modulation/params/param_manager.h"
 #include "playback/mode/arrangement.h"
 #include "playback/mode/session.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/engines/cv_audio_stream.h"
 #include "processing/engines/cv_engine.h"
 #include "processing/engines/usb_audio_stream.h"
+#include "deluge/drivers/usb/userdef/r_usb_paudio_config.h"
 #include "scheduler_api.h"
 #include "storage/audio/audio_file_manager.h"
 #include "storage/flash_storage.h"
@@ -406,6 +408,8 @@ void setupBlankSong() {
 	// Every morph delta points at a ParamManager in the outgoing song.
 	morph.clear();
 	morph.discardPending();
+	deluge::model::track_link::forgetSong(); // fix #6: same reason
+	deluge::elixir_roll::end();              // fix #8: a held stutter-knob roll points into the outgoing song
 
 	currentSong = preLoadedSong;
 	preLoadedSong = nullptr;
@@ -602,7 +606,13 @@ void registerTasks() {
 	p = 21;
 	// these ones are actually "slow" -> file manager just checks if an sd card has been inserted, audio recorder checks
 	// if recordings are finished
-	addRepeatingTask([]() { audioFileManager.slowRoutine(); }, p++, 0.1, 0.1, 0.2, "audio file slow", RESOURCE_SD);
+	// Song change tails: deletes the old song once it has rung out. Here because ~Song() loads SD clusters.
+	addRepeatingTask(
+	    []() {
+		    audioFileManager.slowRoutine();
+		    AudioEngine::songTailRoutine();
+	    },
+	    p++, 0.1, 0.1, 0.2, "audio file slow", RESOURCE_SD);
 	// Needs the SD resources: it can call finishRecording(), which frees the SampleRecorder, and that must not happen
 	// while the card routine is part-way through using it.
 	addRepeatingTask([]() { audioRecorder.slowRoutine(); }, p++, 0.01, 0.09, 0.1, "audio recorder slow",
@@ -617,6 +627,15 @@ void registerTasks() {
 	// handles animations and checks on the timers for any infrequent actions
 	// long term this should probably be made into an idle task
 	addRepeatingTask([]() { uiTimerManager.routine(); }, p++, 0.0001, 0.0007, 0.01, "ui routine", RESOURCE_NONE);
+
+	// Knob Layer: the controller's LED rings follow the Deluge. Returns at once when the layer isn't in use.
+	// Never while the card is being read: a preset or song load yields to tasks part-way through, when the knobs'
+	// target can be a param manager that has just been emptied, and reading it there froze with E411.
+	addRepeatingTask([]() { playbackHandler.knobLayerFeedbackRoutine(); }, p++, 0.03, 0.05, 0.1, "knob layer feedback",
+	                 RESOURCE_SD | RESOURCE_SD_ROUTINE);
+
+	// Machine relay: CCs from the machines on DIN go on to the E16 as SysEx, batched. Returns at once when idle.
+	addRepeatingTask([]() { machine_relay::flush(); }, p++, 0.03, 0.05, 0.1, "machine relay", RESOURCE_NONE);
 
 	// Temp Hold tails: mod FX params gliding back after a hold. Returns at once when nothing is.
 	addRepeatingTask([]() { deluge::modulation::temp_hold::tempHold.tickGlides(); }, p++, 0.01, 0.02, 0.05,
@@ -723,11 +742,6 @@ extern "C" int32_t deluge_main(void) {
 	R_RSPI_Start(SPI_CHANNEL_CV);
 	setPinMux(SPI_CLK.port, SPI_CLK.pin, 3);   // CLK
 	setPinMux(SPI_MOSI.port, SPI_MOSI.pin, 3); // MOSI
-
-	// Here, and not later: setupOLED() a few lines below reconfigures this same channel for
-	// 8-bit display writes, and those are not the settings the converter wants back. The AUX
-	// send stream borrows the block and has to be able to return it exactly as it is now.
-	deluge::processing::engines::cvStreamRecordBootSpiConfig();
 
 	if (have_oled) {
 		// If OLED sharing SPI channel, have to manually control SSL pin.
@@ -840,6 +854,10 @@ extern "C" int32_t deluge_main(void) {
 	    == RuntimeFeatureStateEmulatedDisplay::OnBoot) {
 		deluge::hid::display::swapDisplayType();
 	}
+
+	// Fix #21: the USB Audio switch picks the USB layout now, before USB opens, from the setting just read from flash.
+	// Off is the stock MIDI-only layout. A change in the menu takes effect at the next power-on.
+	usbDescriptorChooseLayout(FlashStorage::usbAudioEnabled ? 1u : 0u);
 
 	usbLock = 1;
 	openUSBHost();
@@ -1071,6 +1089,11 @@ void deleteOldSongBeforeLoadingNew() {
 	AudioEngine::killAllVoices(true); // Need to do this now that we're not bothering getting the old Song's
 	                                  // Instruments detached and everything on delete
 
+	// A song still ringing out from the last song change goes next: this path doesn't load two songs at once.
+	// After killAllVoices() (which reaches the tail song's Sounds too), never before: a song must never be deleted
+	// with voices still alive in it (review 13.1). endSongTailNow() also kills them itself.
+	AudioEngine::endSongTailNow();
+
 	// The other place a Song gets swapped out (playbackHandler's preLoadedSong path, used while
 	// playback is active) clears MidiFollow's stored clip pointers before the old Song goes away.
 	// This is the ordinary "Load Song" path -- taken whenever playback isn't active, which is most
@@ -1085,6 +1108,8 @@ void deleteOldSongBeforeLoadingNew() {
 
 	Song* toDelete = currentSong;
 	morph.clear();
+	deluge::model::track_link::forgetSong(); // fix #6: Track Edit's clips and tracks are about to be deleted
+	deluge::elixir_roll::end(); // fix #8: so is the clip, kit and drum a held stutter-knob roll is striking
 	currentSong = nullptr;
 	void* toDealloc = dynamic_cast<void*>(toDelete);
 	toDelete->~Song();

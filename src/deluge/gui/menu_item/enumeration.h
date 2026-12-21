@@ -1,5 +1,6 @@
 #pragma once
 #include "gui/menu_item/value.h"
+#include <algorithm>
 
 namespace deluge::gui::menu_item {
 
@@ -12,6 +13,18 @@ public:
 	void beginSession(MenuItem* navigatedBackwardFrom) override;
 	void selectEncoderAction(int32_t offset) override;
 	virtual size_t size() = 0;
+	int32_t knobLayerSteps() override {
+		const int32_t range = static_cast<int32_t>(size()) - 1;
+		return (range > 0 && range <= 127) ? range : 0;
+	}
+	int32_t knobLayerValue() override {
+		const int64_t count = static_cast<int64_t>(size());
+		if (count <= 1) {
+			return -1;
+		}
+		const int64_t v = std::clamp<int64_t>(getValue(), 0, count - 1);
+		return static_cast<int32_t>((v * 127 + (count - 1) / 2) / (count - 1));
+	}
 	/// @brief  Should this menu wrap around?
 	virtual bool wrapAround();
 	void renderInHorizontalMenu(const SlotPosition& slot) override;

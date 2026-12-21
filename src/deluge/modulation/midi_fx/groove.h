@@ -94,10 +94,19 @@ struct Settings {
 /// The template an id refers to, or nullptr for off / an id that is not loaded.
 [[nodiscard]] const Template* templateFor(uint8_t id);
 /// Adds a user template to the session library, or finds an identical one already there. Returns its
-/// id, or kOff if the library is full.
+/// id, or kOff if the library is full. A file of the same name but different content gets a slot of its
+/// own: rewriting the slot in place would change the groove of every clip still using the old version.
 uint8_t internUser(const Template& t);
-/// How many user templates the session library holds (ids kUserBase .. kUserBase + n - 1).
+/// How far up the session library's ids go (ids kUserBase .. kUserBase + n - 1). A slot below that may
+/// be free: templateFor() returns nullptr for it.
 [[nodiscard]] int32_t numUserLoaded();
+/// Frees every user template whose slot `keep` (indexed by id - kUserBase) leaves false, so the slot can
+/// be used again. Anything still pointing at a freed id plays as if no template were chosen.
+void releaseUserTemplates(const bool keep[kMaxUser]);
+/// Frees every user template that nothing still refers to: the current song, a song loaded and waiting
+/// to launch, or an open Temp Hold. Hardware side (groove_file.cpp). Called when the library is full
+/// and before a song is read; never while one is being read.
+void releaseUnusedUserTemplates();
 [[nodiscard]] bool isValidStepsPerQuarter(int32_t spq);
 
 /// Turns Ableton groove (.agr) XML into a template. Pure, so it can be tested off the hardware.

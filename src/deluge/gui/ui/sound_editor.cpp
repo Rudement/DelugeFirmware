@@ -54,6 +54,10 @@
 #include "storage/flash_storage.h"
 #include "storage/multi_range/multisample_range.h"
 #include "util/comparison.h"
+#include <algorithm>
+#include <iterator>
+#include <optional>
+#include <utility>
 
 using namespace deluge;
 using namespace deluge::gui;
@@ -988,6 +992,9 @@ ActionResult SoundEditor::exitCompletely() {
 		runtimeFeatureSettings.writeSettingsToFile();
 		midiFollow.writeDefaultsToFile();
 		display->removeWorkingAnimation();
+		// A setting can change how the grid looks (e.g. Rudement upgrades > Altered notes), and the Settings
+		// menu leaves the grid on screen, so redraw it on the way out - as the Note Editor does (fix #30).
+		uiNeedsRendering(this, 0xFFFFFFFF, 0);
 	}
 	else if (inNoteEditor()) {
 		instrumentClipView.exitNoteEditor();
@@ -1337,10 +1344,184 @@ void SoundEditor::scrollFinished() {
 const uint32_t selectEncoderUIModes[] = {UI_MODE_HOLDING_AFFECT_ENTIRE_IN_SOUND_EDITOR, UI_MODE_NOTES_PRESSED,
                                          UI_MODE_AUDITIONING, UI_MODE_STUTTERING, 0};
 
+namespace {
+/// Knob Layer grids: on the LFO and envelope menus the 16 knobs reach two LFOs or two envelopes at once - 1+2 or
+/// 3+4, the pair of the one on screen. Knob 13 is never used here, so the controller can keep it for its own job
+/// (the E16's Random).
+///   LFOs:       knobs 1-4 the first (Shape, Sync, Phase, Rate), 5-8 the second; 9-16 free.
+///   Envelopes:  knobs 1-4 the first's Attack, Decay, Sustain, Release, 5-6 its Shape, Repeat;
+///               knobs 9-12 the second's Attack, Decay, Sustain, Release, 14-15 its Shape, Repeat.
+/// That holds on the pages reached from a shortcut (the LFO / envelope groups) and on a single LFO or envelope menu
+/// opened from the sound menu.
+using deluge::gui::menu_item::HorizontalMenu;
+using deluge::gui::menu_item::HorizontalMenuGroup;
+HorizontalMenu* const kLfoMenus[] = {&lfo1Menu, &lfo2Menu, &lfo3Menu, &lfo4Menu};
+HorizontalMenu* const kEnvMenus[] = {&env1Menu, &env2Menu, &env3Menu, &env4Menu};
+
+/// Per knob: which of the pair (0 = first, 1 = second) and which of its settings, or -1 for a free knob.
+struct GridKnob {
+	int8_t which;
+	int8_t setting;
+};
+constexpr GridKnob kLfoGrid[16] = {
+    {0, 0},  {0, 1},  {0, 2},  {0, 3},  {1, 0},  {1, 1},  {1, 2},  {1, 3},
+    {-1, 0}, {-1, 0}, {-1, 0}, {-1, 0}, {-1, 0}, {-1, 0}, {-1, 0}, {-1, 0},
+};
+constexpr GridKnob kEnvGrid[16] = {
+    {0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4},  {0, 5}, {-1, 0}, {-1, 0},
+    {1, 0}, {1, 1}, {1, 2}, {1, 3}, {-1, 0}, {1, 4}, {1, 5},  {-1, 0},
+};
+
+int32_t indexIn(HorizontalMenu* const (&menus)[4], const MenuItem* menu) {
+	for (int32_t i = 0; i < 4; i++) {
+		if (menus[i] == menu) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+struct Grid {
+	HorizontalMenu* const (*menus)[4];
+	const GridKnob* knobs;
+	int32_t pair; ///< 0 = 1+2, 1 = 3+4
+	bool isLfo;
+};
+
+/// The grid this menu has, if any: the LFO or envelope pair of the page on screen.
+std::optional<Grid> gridOf(const MenuItem* current) {
+	const std::pair<HorizontalMenuGroup*, HorizontalMenu* const(*)[4]> kinds[] = {{&lfoMenuGroup, &kLfoMenus},
+	                                                                              {&envMenuGroup, &kEnvMenus}};
+	for (const auto& [group, menus] : kinds) {
+		int32_t shown = -1;
+		if (current == group) {
+			shown = std::max(0, static_cast<int>(indexIn(*menus, group->currentMenu())));
+		}
+		else {
+			shown = indexIn(*menus, current);
+		}
+		if (shown >= 0) {
+			const bool isLfo = (group == &lfoMenuGroup);
+			return Grid{menus, isLfo ? kLfoGrid : kEnvGrid, shown / 2, isLfo};
+		}
+	}
+	return std::nullopt;
+}
+
+/// Which LFO / envelope (1-4) knob index belongs to on a grid, or 0 if it's a free knob or there is no grid.
+int32_t gridNumber(const MenuItem* current, int32_t index) {
+	if (index < 0 || index > 15) {
+		return 0;
+	}
+	const auto grid = gridOf(current);
+	if (!grid.has_value() || grid->knobs[index].which < 0) {
+		return 0;
+	}
+	return grid->pair * 2 + grid->knobs[index].which + 1;
+}
+
+/// The setting knob index (0-15) turns in this menu: on a grid, the knob's LFO / envelope setting; elsewhere the
+/// menu's index-th setting, or for a single setting on screen, the first knob. nullptr if there is none.
+MenuItem* knobLayerItemIn(MenuItem* current, int32_t index) {
+	if (current == nullptr || index < 0 || index > 15) {
+		return nullptr;
+	}
+	MenuItem* target = nullptr;
+	if (const auto grid = gridOf(current); grid.has_value()) {
+		const int32_t number = gridNumber(current, index);
+		target = (number > 0) ? (*grid->menus)[number - 1]->knobLayerItem(grid->knobs[index].setting) : nullptr;
+	}
+	else if (current->isSubmenu()) {
+		target = static_cast<deluge::gui::menu_item::Submenu*>(current)->knobLayerItem(index);
+	}
+	else if (index == 0) {
+		target = current; // a single setting on screen: the first knob is it
+	}
+	return (target == nullptr || target->isSubmenu()) ? nullptr : target;
+}
+} // namespace
+
+void SoundEditor::knobLayerCC(int32_t index, int32_t ccValue, int32_t position) {
+	MenuItem* current = getCurrentMenuItem();
+	MenuItem* target = knobLayerItemIn(current, index);
+	if (target == nullptr || !target->selectEncoderActionIsPermitted()) {
+		return;
+	}
+	target->readCurrentValue();
+	int32_t offset = ccValue; // a relative turn, as the select encoder would give
+
+	// Settings with up to 128 values: the knob's position (0-127) picks the value, so a sweep from one end to the
+	// other goes through every value once, in order, and the knob's ring and the setting stay in step. If the knob
+	// is far from where the setting is (it hasn't been sent the value yet), wait: the value is sent back to it as
+	// soon as it stops, and from there it picks up smoothly.
+	const int32_t steps = target->knobLayerSteps();
+	if (steps > 0 && position >= 0 && position <= 127) {
+		const int32_t shown = target->knobLayerValue(); // where the setting is, as 0-127
+		if (shown < 0) {
+			return;
+		}
+		// Half a step of slack (a knob sits anywhere inside its value's slice), plus a little for a quick turn.
+		const int32_t slack = 12 + (127 + steps) / (2 * steps);
+		if (position - shown > slack || shown - position > slack) {
+			return;
+		}
+		const int32_t currentStep = (shown * steps + 63) / 127;
+		const int32_t wantedStep = (position * steps + 63) / 127;
+		offset = wantedStep - currentStep;
+		if (offset == 0) {
+			return;
+		}
+	}
+	if (current != target) {
+		// A child it doesn't hold (the other LFO or envelope, from a menu opened from the sound menu) leaves the
+		// selection as it was. In the LFO / envelope groups it turns the screen to that page.
+		static_cast<deluge::gui::menu_item::Submenu*>(current)->focusChild(target);
+		if (current == &lfoMenuGroup || current == &envMenuGroup) {
+			renderUIsForOled();
+		}
+	}
+	doSelectEncoderAction(offset, target);
+}
+
+MenuItem* SoundEditor::knobLayerTarget(int32_t index) {
+	return knobLayerItemIn(getCurrentMenuItem(), index);
+}
+
+int32_t SoundEditor::knobLayerValue(int32_t index) {
+	MenuItem* current = getCurrentMenuItem();
+	MenuItem* target = knobLayerItemIn(current, index);
+	if (target == nullptr) {
+		return -1;
+	}
+	if (target != current) {
+		target->readCurrentValue(); // the one being edited already holds its live value
+	}
+	return target->knobLayerValue();
+}
+
+int32_t SoundEditor::knobLayerRow(int32_t index) {
+	return gridNumber(getCurrentMenuItem(), index);
+}
+
+const char* SoundEditor::knobLayerTitle() {
+	const auto grid = gridOf(getCurrentMenuItem());
+	if (!grid.has_value()) {
+		return nullptr;
+	}
+	if (grid->isLfo) {
+		return (grid->pair == 0) ? "LFO 1+2" : "LFO 3+4";
+	}
+	return (grid->pair == 0) ? "ENV 1+2" : "ENV 3+4";
+}
+
 void SoundEditor::selectEncoderAction(int8_t offset) {
-	int8_t scaledOffset = offset;
+	doSelectEncoderAction(offset, nullptr);
+}
+
+void SoundEditor::doSelectEncoderAction(int32_t offset, MenuItem* direct) {
+	int32_t scaledOffset = offset;
 	// 5x acceleration of select encoder when holding the shift button
-	if (Buttons::isButtonPressed(deluge::hid::button::SHIFT)) {
+	if (direct == nullptr && Buttons::isButtonPressed(deluge::hid::button::SHIFT)) {
 		scaledOffset *= 5;
 	}
 
@@ -1375,7 +1556,12 @@ void SoundEditor::selectEncoderAction(int8_t offset) {
 			}
 		}
 
-		item->selectEncoderAction(item->isSubmenu() ? offset : scaledOffset);
+		if (direct != nullptr) {
+			direct->selectEncoderAction(offset);
+		}
+		else {
+			item->selectEncoderAction(item->isSubmenu() ? offset : scaledOffset);
+		}
 
 		if (currentSound) {
 			if (getCurrentMenuItem()->selectEncoderActionEditsInstrument()) {
@@ -1981,6 +2167,23 @@ bool SoundEditor::setup(Clip* clip, const MenuItem* item, int32_t sourceIndex) {
 			// Kit
 			if (outputType == OutputType::KIT) {
 				Drum* selectedDrum = ((Kit*)output)->selectedDrum;
+
+				// Elixir AE Free: no row selected and not the kit menu - select the clip's first Elixir row and
+				// open its menu, rather than doing nothing
+				if (!setupKitGlobalFXMenu && selectedDrum == nullptr
+				    && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ElixirAeFree)) {
+					for (int32_t i = 0; i < instrumentClip->noteRows.getNumElements(); i++) {
+						Drum* rowDrum = instrumentClip->noteRows.getElement(i)->drum;
+						if (rowDrum != nullptr && rowDrum->type == DrumType::SOUND
+						    && static_cast<SoundDrum*>(rowDrum)->isElixir()) {
+							instrumentClipView.setSelectedDrum(rowDrum);
+							if (((Kit*)output)->selectedDrum == rowDrum) {
+								selectedDrum = rowDrum;
+							}
+							break;
+						}
+					}
+				}
 
 				// If Affect Entire is selected and you didn't enter menu using a grid shortcut for a kit row param
 				if (setupKitGlobalFXMenu) {

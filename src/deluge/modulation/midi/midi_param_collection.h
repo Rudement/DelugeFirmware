@@ -73,6 +73,10 @@ public:
 
 	MIDIParamVector params;
 
+	/// MIDI Row Knobs (Rudement): this collection holds a MIDI kit row's gold-knob automation (paramId = knob index
+	/// 0-15), not a MIDI instrument's CCs. Its ModControllable is then that row's MIDIDrum, which sends the knob's CC.
+	bool isRowKnobs = false;
+
 private:
 	void deleteAllParams(Action* action = NULL, bool deleteStorageToo = true);
 };

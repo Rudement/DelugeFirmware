@@ -64,6 +64,11 @@ void toggleKitTarget();
 /// Returns false if the mode is off, so SELECT keeps its ordinary meaning.
 bool openMenu();
 
+/// LOAD while the mode is on: open the preset browser for the picked track. The preset chosen replaces the
+/// instrument on every clip of the track (kit rows line up as in a one-clip swap). The mode ends first, since the
+/// track it picked is about to be replaced. Synth and kit tracks only. Returns false if the mode is off, so LOAD
+/// keeps its ordinary meaning.
+bool openLoad();
 /// The clip the Track Edit menu is editing, or nullptr when that menu is not open. SoundEditor consults this so that,
 /// with song view underneath, it still edits a clip rather than the song.
 Clip* menuClip();
@@ -72,6 +77,27 @@ Clip* menuClip();
 /// song's current clip and the kit's Affect-entire back as they were, re-aims the knobs, and returns true so the mode
 /// stays on. Returns false otherwise.
 bool returnFromMenu();
+
+/// Called just before the current song is replaced or deleted (song load, song swap, new song). Forgets the mode and
+/// its menu entirely: every clip, output and flag it remembers belongs to the song that is going away. Nothing is
+/// written anywhere, so it is safe whether or not that song still exists, and no UI is touched (none is open at
+/// those moments). The next song view opens with the mode off, as it would after a power-on.
+void forgetSong();
+
+/// Called whenever `clip` leaves the current song or is freed (undo/redo of a clip's existence, a dropped pending
+/// overdub, a deleted clip, Kit Split). If the gold knobs or the Track Edit menu were aimed at it, lets go of it at once,
+/// so nothing reads or writes it after it is gone (fix #27, review 4.3). Only compares pointers. The knobs are re-aimed
+/// at another clip on the track a moment later, from song view (reaimIfLost()).
+void forgetClip(Clip const* clip);
+
+/// Called whenever `output` leaves the current song's track list (deleted, hibernated, or its creation undone). If it is
+/// the picked track, the mode goes back to "pick a track" (fix #27). Only compares pointers.
+void forgetOutput(Output const* output);
+
+/// Called from song view's flash timer and from a gold-knob turn while the knobs have nothing to act on. If forgetClip()
+/// or forgetOutput() took the knobs' clip away, aims them at another clip on the picked track (or none) and redraws.
+/// Returns true if it re-aimed (or cleared) anything.
+bool reaimIfLost();
 
 /// Called from AutoParam after a user edit has been applied to `source`. Writes the same value to the same
 /// parameter of every other clip on the picked track. Does nothing unless the mode is on, the edit was made on a

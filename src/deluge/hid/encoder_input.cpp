@@ -34,6 +34,8 @@
 #include "processing/stem_export/stem_export.h"
 #include "util/functions.h"
 
+#include <algorithm>
+
 namespace deluge::hid::encoders {
 
 uint32_t timeModEncoderLastTurned[2];
@@ -177,7 +179,11 @@ checkResult:
 
 				// Do it, only if
 				if (offset + modEncoderInitialTurnDirection[e] != 0) {
-					int8_t offset_accelerated = offset * encoder.calcNextKnobSpeed(offset);
+					// Fix #32: work in int32 and clamp. The tick count can reach 43 or more on a hard, fast spin, and
+					// times the up-to-3x acceleration that no longer fits an int8 -- it wrapped to the other sign and
+					// the knob jumped backwards (e.g. -50 x 3 = -150 -> +106). Upstream reworked this in #5391.
+					const int32_t offset_accelerated = std::clamp<int32_t>(
+					    static_cast<int32_t>(offset * encoder.calcNextKnobSpeed(offset)), -127, 127);
 
 					getCurrentUI()->modEncoderAction(e, offset_accelerated);
 

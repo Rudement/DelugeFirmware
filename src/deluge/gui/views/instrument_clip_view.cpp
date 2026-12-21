@@ -20,6 +20,8 @@
 #include "extern.h"
 #include "fatfs.hpp"
 #include "gui/colour/colour.h"
+#include "gui/colour/hue_step.h"
+#include "gui/context_menu/new_kit.h"
 #include "gui/context_menu/stem_export/cancel_stem_export.h"
 #include "gui/l10n/l10n.h"
 #include "gui/menu_item/colour.h"
@@ -974,6 +976,15 @@ bool InstrumentClipView::handleInstrumentChange(OutputType outputType) {
 		is_fm = Buttons::isButtonPressed(deluge::hid::button::MOD7)
 		        && (runtimeFeatureSettings.get(RuntimeFeatureSettingType::EnableDX7Engine)
 		            == RuntimeFeatureStateToggle::On);
+	}
+
+	// SHIFT + KIT with Elixir Drums on: sample kit, Elixir kit, or import LXR kits.
+	if (outputType == OutputType::KIT && Buttons::isShiftButtonPressed()
+	    && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnableElixirDrums)) {
+		if (gui::context_menu::newKit.setupAndCheckAvailability()) {
+			openUI(&gui::context_menu::newKit);
+			return true;
+		}
 	}
 
 	if (!isMIDIorCV && (is_fm || Buttons::isShiftButtonPressed())) {
@@ -2061,9 +2072,12 @@ doRegularEditPadActionProbably:
 			return commandActivateSongMacro(y, velocity);
 		}
 		// Kit row solo: hold the horizontal (<>) encoder and press a row's mute pad - the same gesture that
-		// solos a clip in Song view. This combination did nothing in a kit before.
+		// solos a clip in Song view. Stock ignores this press: holding <> enters
+		// UI_MODE_HOLDING_HORIZONTAL_ENCODER_BUTTON, which mutePadActionUIModes does not allow.
 		// Read the button itself rather than the UI mode: other modes can be set alongside it while playing.
+		// Kit row solo switch Off: the press falls through to stock handling, which ignores it (fix #30).
 		else if (getCurrentOutputType() == OutputType::KIT
+		         && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::KitRowSolo)
 		         && Buttons::isButtonPressed(deluge::hid::button::X_ENC) && !isUIModeActive(UI_MODE_AUDITIONING)
 		         && !isUIModeActive(UI_MODE_NOTES_PRESSED)) {
 			if (velocity) {
@@ -4628,7 +4642,7 @@ void InstrumentClipView::recalculateColour(uint8_t yDisplay) {
 	int32_t colourOffset = 0;
 	NoteRow* noteRow = getCurrentInstrumentClip()->getNoteRowOnScreen(yDisplay, currentSong);
 	if (noteRow) {
-		colourOffset = noteRow->getColourOffset(getCurrentInstrumentClip());
+		colourOffset = noteRow->getColourPacked(getCurrentInstrumentClip());
 	}
 	rowColour[yDisplay] = getCurrentInstrumentClip()->getMainColourFromY(
 	    getCurrentInstrumentClip()->getYNoteFromYDisplay(yDisplay, currentSong), colourOffset);
@@ -6128,6 +6142,9 @@ void InstrumentClipView::drawNoteCode(uint8_t yDisplay) {
 // Live chord inspector: if 2+ audition pads are held (a chord), name it (Roman + absolute, spelled to
 // the song's key) and show it. Read-only — reads which rows are auditioned, never edits notes.
 bool InstrumentClipView::drawHeldChordName() {
+	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ChordNames)) {
+		return false; // Chord names Off (fix #25): stock's single note name
+	}
 	InstrumentClip* clip = getCurrentInstrumentClip();
 	uint8_t notes[16];
 	int32_t count = 0;
@@ -6155,7 +6172,13 @@ bool InstrumentClipView::drawHeldChordName() {
 	else {
 		sprintf(full, "%s", absName);
 	}
-	display->setScrollingText(full);
+	// OLED has no scrolling numeric layer (setScrollingText does nothing there): popup, like a single note name.
+	if (display->haveOLED()) {
+		display->popupTextTemporary(full);
+	}
+	else {
+		display->setScrollingText(full);
+	}
 	return true;
 }
 
@@ -6290,7 +6313,7 @@ void InstrumentClipView::enterScaleMode(uint8_t yDisplay) {
 
 				PadLEDs::animatedRowGoingTo[PadLEDs::numAnimatedRows] = yDisplayTo;
 				PadLEDs::animatedRowGoingFrom[PadLEDs::numAnimatedRows] = yDisplayFrom;
-				RGB mainColour = clip->getMainColourFromY(thisNoteRow->y, thisNoteRow->getColourOffset(clip));
+				RGB mainColour = clip->getMainColourFromY(thisNoteRow->y, thisNoteRow->getColourPacked(clip));
 				RGB tailColour = mainColour.forTail();
 				RGB blurColour = mainColour.forBlur();
 
@@ -6388,7 +6411,7 @@ void InstrumentClipView::exitScaleMode() {
 			    || (yDisplayFrom >= 0 && yDisplayFrom < kDisplayHeight)) {
 				PadLEDs::animatedRowGoingTo[PadLEDs::numAnimatedRows] = yDisplayTo;
 				PadLEDs::animatedRowGoingFrom[PadLEDs::numAnimatedRows] = yDisplayFrom;
-				RGB mainColour = clip->getMainColourFromY(thisNoteRow->y, thisNoteRow->getColourOffset(clip));
+				RGB mainColour = clip->getMainColourFromY(thisNoteRow->y, thisNoteRow->getColourPacked(clip));
 				RGB tailColour = mainColour.forTail();
 				RGB blurColour = mainColour.forBlur();
 
@@ -6700,8 +6723,16 @@ ActionResult InstrumentClipView::verticalEncoderAction(int32_t offset, bool inCa
 
 	// If encoder button pressed
 	else if (Buttons::isButtonPressed(deluge::hid::button::Y_ENC)) {
+		// Shift + push-and-turn: the in-between colours, wherever that combination was unused - a held row (Euclidean
+		// ignores shift) or a whole kit. On a synth/MIDI clip with nothing held it stays "transpose by row".
+		if (Buttons::isShiftButtonPressed() && !inNoteRowEditor
+		    && (isUIModeActiveExclusively(UI_MODE_AUDITIONING)
+		        || (!currentUIMode && getCurrentOutputType() == OutputType::KIT))) {
+			commandShiftColour(offset, true);
+		}
+
 		// User may be trying to move a noteCode...
-		if (isUIModeActiveExclusively(UI_MODE_AUDITIONING)) {
+		else if (isUIModeActiveExclusively(UI_MODE_AUDITIONING)) {
 			commandEuclidean(offset);
 		}
 
@@ -6954,7 +6985,7 @@ void InstrumentClipView::commandTransposeScreen(int32_t offset, bool inOctave) {
 	uiNeedsRendering(getRootUI(), 0xFFFFFFFF, 0xFFFFFFFF);
 }
 
-void InstrumentClipView::commandShiftColour(int32_t offset) {
+void InstrumentClipView::commandShiftColour(int32_t offset, bool fine) {
 	uint32_t whichRowsToRender = 0;
 
 	// If NoteRow(s) auditioned, shift its colour (Kits only)
@@ -6975,7 +7006,7 @@ void InstrumentClipView::commandShiftColour(int32_t offset) {
 					NoteRow* noteRow = modelStackWithNoteRow->getNoteRowAllowNull();
 					if (noteRow) { // This is fine. If we were in Kit mode, we could only be auditioning if
 						           // there was a NoteRow already
-						noteRow->colourOffset += offset;
+						deluge::gui::colour::stepHue(noteRow->colourOffset, noteRow->colourFine, offset, fine);
 						if (noteRow->colourOffset >= 72) {
 							noteRow->colourOffset -= 72;
 						}
@@ -6993,7 +7024,8 @@ void InstrumentClipView::commandShiftColour(int32_t offset) {
 	// Otherwise, adjust whole colour spectrum
 	else if (currentUIMode == UI_MODE_NONE) {
 shiftAllColour:
-		getCurrentInstrumentClip()->colourOffset += offset;
+		deluge::gui::colour::stepHue(getCurrentInstrumentClip()->colourOffset, getCurrentInstrumentClip()->colourFine,
+		                             offset, fine);
 		recalculateColours();
 		whichRowsToRender = 0xFFFFFFFF;
 	}
@@ -7540,6 +7572,13 @@ doCompareNote:
 					noteRow->paramManager.nudgeAutomationHorizontallyAtPos(
 					    editPadPresses[i].intendedPos, offset, modelStackWithThreeMainThingsForNoteRow->getLoopLength(),
 					    action, modelStackWithThreeMainThingsForNoteRow, nudgeAutomation, nudgeMPE, distanceTilNext);
+					// MIDI Row Knobs: a MIDI row's knob automation nudges with its notes too.
+					if (nudgeAutomation && noteRow->knobParamsInUse()) {
+						ModelStackWithThreeMainThings* modelStackWithKnobs = noteRow->addKnobParams(modelStackWithNoteRow);
+						noteRow->knobParams->nudgeAutomationHorizontallyAtPos(
+						    editPadPresses[i].intendedPos, offset, modelStackWithKnobs->getLoopLength(), action,
+						    modelStackWithKnobs, true, false, distanceTilNext);
+					}
 				}
 
 				// WARNING! A bit dodgy, but at this stage, we can no longer refer to modelStackWithNoteRow, cos
@@ -7803,7 +7842,7 @@ void InstrumentClipView::fillOffScreenImageStores() {
 			if (isSameNote(yNote, currentSong->key.rootNote)) {
 				int32_t colourOffset = 0;
 				if (NoteRow* noteRow = getCurrentInstrumentClip()->getNoteRowOnScreen(yDisplay, currentSong)) {
-					colourOffset = noteRow->getColourOffset(getCurrentInstrumentClip());
+					colourOffset = noteRow->getColourPacked(getCurrentInstrumentClip());
 				}
 				rowImage[kDisplayWidth + 1] = getCurrentInstrumentClip()->getMainColourFromY(yNote, colourOffset);
 			}

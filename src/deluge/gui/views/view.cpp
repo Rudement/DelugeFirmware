@@ -16,6 +16,8 @@
  */
 
 #include "gui/views/view.h"
+#include "model/drum/midi_drum.h"
+#include "modulation/midi/midi_param_collection.h"
 #include "definitions_cxx.hpp"
 #include "deluge/model/settings/runtime_feature_settings.h"
 #include "dsp/reverb/reverb.hpp"
@@ -25,6 +27,7 @@
 #include "gui/context_menu/clip_settings/clip_settings.h"
 #include "gui/l10n/l10n.h"
 #include "gui/menu_item/colour.h"
+#include "gui/menu_item/elixir/filter_cycle.h"
 #include "gui/menu_item/submenu.h"
 #include "gui/ui/keyboard/keyboard_screen.h"
 #include "gui/ui/load/load_instrument_preset_ui.h"
@@ -84,6 +87,7 @@
 #include "playback/mode/arrangement.h"
 #include "playback/mode/session.h"
 #include "processing/audio_output.h"
+#include <cstring>
 #include "processing/engines/audio_engine.h"
 #include "processing/sound/sound.h"
 #include "processing/sound/sound_drum.h"
@@ -821,6 +825,9 @@ void View::midiLearnFlash() {
 	}
 }
 
+/// Why the last Elixir AFFECT ENTIRE takeover check said no (for debugging; not shown).
+[[maybe_unused]] static const char* elixirWhyNot = "";
+
 void View::modEncoderAction(int32_t whichModEncoder, int32_t offset) {
 	// this routine used to exit if shift was held, but the shift+encoder combo does not seem used anywhere else either
 	//  if (Buttons::isShiftButtonPressed()) {
@@ -829,13 +836,22 @@ void View::modEncoderAction(int32_t whichModEncoder, int32_t offset) {
 
 	// Track edit mode with no usable track picked yet: say so rather than leaving the knob dead.
 	if (deluge::model::track_link::modeIsOn() && !activeModControllableModelStack.modControllable) {
-		display->displayPopup("PICK A TRACK");
+		// Fix #27: if the knobs' clip has just gone (undo, Stop), aim them at the track again. This click is
+		// used for that; the next one edits.
+		if (!deluge::model::track_link::reaimIfLost()) {
+			display->displayPopup("PICK A TRACK");
+		}
 		return;
 	}
 
 	if (activeModControllableModelStack.modControllable) {
 
 		HIDSysex::sendFxContext(); // Chroma: gold-knob turn → tell a following host we're on FX (throttled)
+
+		if (elixirAffectEntireKnob(whichModEncoder, offset)) {
+			instrumentBeenEdited();
+			return;
+		}
 
 		bool noteTailsAllowedBefore;
 		ModelStackWithAutoParam* modelStackWithParam = getModelStackWithParam(whichModEncoder, noteTailsAllowedBefore);
@@ -852,6 +868,337 @@ void View::modEncoderAction(int32_t whichModEncoder, int32_t offset) {
 	}
 
 	instrumentBeenEdited();
+}
+
+namespace {
+
+/// The params on Elixir's own gold knobs (see Sound::setElixirKnobs).
+bool isElixirKnobParam(ParamDescriptor d) {
+	if (!d.isJustAParam()) {
+		return false;
+	}
+	const int32_t p = d.getJustTheParam();
+	return p == params::LOCAL_OSC_A_PHASE_WIDTH || p == params::LOCAL_OSC_A_WAVE_INDEX
+	       || p == params::LOCAL_PITCH_ADJUST
+	       || (p >= params::UNPATCHED_START + params::UNPATCHED_SOUND_ELIXIR_ATTACK
+	           && p <= params::UNPATCHED_START + params::UNPATCHED_SOUND_ELIXIR_LFO_AMOUNT);
+}
+
+/// One row's param `p` (patched, or UNPATCHED_START + an unpatched-sound id). nullptr if it has none.
+ModelStackWithAutoParam* rowParam(ModelStackWithThreeMainThings* modelStack, int32_t p) {
+	auto* paramManager = static_cast<ParamManagerForTimeline*>(modelStack->paramManager);
+	if (paramManager == nullptr || !paramManager->containsAnyMainParamCollections()) {
+		return nullptr;
+	}
+	ParamCollectionSummary* summary;
+	int32_t id;
+	if (p >= params::UNPATCHED_START) {
+		id = p - params::UNPATCHED_START;
+		summary = paramManager->getUnpatchedParamSetSummary();
+	}
+	else {
+		if (!paramManager->containsPatchedParamCollections()) {
+			return nullptr;
+		}
+		id = p;
+		summary = paramManager->getPatchedParamSetSummary();
+	}
+	ModelStackWithParamId* withId = modelStack->addParamCollectionAndId(summary->paramCollection, summary, id);
+	ModelStackWithAutoParam* withParam = withId->paramCollection->getAutoParamFromId(withId, true);
+	return withParam->autoParam != nullptr ? withParam : nullptr;
+}
+
+} // namespace
+
+namespace {
+
+/// The Elixir row the AFFECT ENTIRE knobs take their layout and readout from: the selected row if it is an
+/// Elixir row; otherwise, with Elixir AE Free on, the clip's first Elixir row. nullptr if neither.
+SoundDrum* elixirReferenceRow(InstrumentClip* clip, Kit* kit) {
+	Drum* drum = kit->selectedDrum;
+	if (drum != nullptr && drum->type == DrumType::SOUND && static_cast<SoundDrum*>(drum)->isElixir()) {
+		return static_cast<SoundDrum*>(drum);
+	}
+	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ElixirAeFree)) {
+		return nullptr;
+	}
+	for (int32_t i = 0; i < clip->noteRows.getNumElements(); i++) {
+		Drum* rowDrum = clip->noteRows.getElement(i)->drum;
+		if (rowDrum != nullptr && rowDrum->type == DrumType::SOUND && static_cast<SoundDrum*>(rowDrum)->isElixir()) {
+			return static_cast<SoundDrum*>(rowDrum);
+		}
+	}
+	return nullptr;
+}
+
+/// AFFECT ENTIRE on a kit, an Elixir row selected, and `whichModEncoder` on one of that row's Elixir
+/// knobs: the clip, the selected row and the knob's param. False otherwise.
+bool elixirAffectEntireTarget(int32_t whichModEncoder, InstrumentClip*& clip, SoundDrum*& selected, int32_t& p) {
+	ModControllable* active = view.activeModControllableModelStack.modControllable;
+	if (active == nullptr || !active->isKit()) {
+		elixirWhyNot = "ELX: not kit";
+		return false;
+	}
+	if (!view.activeModControllableModelStack.timelineCounterIsSet()) {
+		elixirWhyNot = "ELX: no clip";
+		return false;
+	}
+	clip = static_cast<InstrumentClip*>(view.activeModControllableModelStack.getTimelineCounter());
+	if (clip->type != ClipType::INSTRUMENT || clip->output->type != OutputType::KIT) {
+		elixirWhyNot = "ELX: not kit clip";
+		return false;
+	}
+	if (!clip->affectEntire) {
+		elixirWhyNot = "ELX: AE off";
+		return false;
+	}
+	Kit* kit = static_cast<Kit*>(clip->output);
+	SoundDrum* reference = elixirReferenceRow(clip, kit);
+	if (reference == nullptr) {
+		elixirWhyNot = (kit->selectedDrum == nullptr) ? "ELX: no row sel" : "ELX: row not elixir";
+		return false;
+	}
+	uint8_t* mode = active->getModKnobMode();
+	if (mode == nullptr) {
+		elixirWhyNot = "ELX: no mode";
+		return false;
+	}
+	selected = reference;
+	const ParamDescriptor d = selected->modKnobs[*mode][whichModEncoder].paramDescriptor;
+	if (!isElixirKnobParam(d)) {
+		static char why[32];
+		snprintf(why, sizeof(why), "ELX: m%d k%d p%d", static_cast<int>(*mode), static_cast<int>(whichModEncoder),
+		         static_cast<int>(d.isJustAParam() ? d.getJustTheParam() : -1));
+		elixirWhyNot = why;
+		return false;
+	}
+	p = d.getJustTheParam();
+	elixirWhyNot = "";
+	return true;
+}
+
+/// One Elixir row's model stack (in `memory`) with param `p`. nullptr if the row has none.
+ModelStackWithAutoParam* elixirRowParam(char* memory, InstrumentClip* clip, int32_t noteRowIndex, NoteRow* noteRow,
+                                        int32_t p) {
+	ModelStackWithThreeMainThings* rowStack =
+	    setupModelStackWithTimelineCounter(memory, currentSong, clip)
+	        ->addNoteRow(noteRowIndex, noteRow)
+	        ->addOtherTwoThings(static_cast<SoundDrum*>(noteRow->drum), &noteRow->paramManager);
+	return rowParam(rowStack, p);
+}
+
+} // namespace
+
+bool View::isAffectEntireElixirRowParams(ParamManager* paramManager) {
+	// AFFECT ENTIRE with an Elixir row selected: the knobs show that row, so its changes (a Temp Hold
+	// snapping back, automation) redraw them too.
+	ModControllable* active = activeModControllableModelStack.modControllable;
+	if (paramManager == nullptr || active == nullptr || !active->isKit()
+	    || !activeModControllableModelStack.timelineCounterIsSet()) {
+		return false;
+	}
+	auto* clip = static_cast<InstrumentClip*>(activeModControllableModelStack.getTimelineCounter());
+	if (clip->type != ClipType::INSTRUMENT || !clip->affectEntire) {
+		return false;
+	}
+	SoundDrum* drum = elixirReferenceRow(clip, static_cast<Kit*>(active));
+	if (drum == nullptr) {
+		return false;
+	}
+	NoteRow* noteRow = clip->getNoteRowForDrum(drum);
+	return noteRow != nullptr && &noteRow->paramManager == paramManager;
+}
+
+ModelStackWithAutoParam* View::elixirAffectEntireIndicatorParam(int32_t whichModEncoder, char* memory) {
+	InstrumentClip* clip;
+	SoundDrum* selected;
+	int32_t p;
+	if (!elixirAffectEntireTarget(whichModEncoder, clip, selected, p)) {
+		return nullptr;
+	}
+	int32_t index = -1;
+	NoteRow* noteRow = clip->getNoteRowForDrum(selected, &index);
+	if (noteRow == nullptr) {
+		return nullptr;
+	}
+	return elixirRowParam(memory, clip, index, noteRow, p);
+}
+
+bool View::elixirAffectEntireKnob(int32_t whichModEncoder, int32_t offset) {
+	InstrumentClip* clip;
+	SoundDrum* selected;
+	int32_t p;
+	if (!elixirAffectEntireTarget(whichModEncoder, clip, selected, p)) {
+		return false;
+	}
+	namespace temp_hold = deluge::modulation::temp_hold;
+	const bool tempHolding = temp_hold::TempHold::shouldCapture();
+
+	// The same turn on every Elixir row: each moves from where it is, so their differences stay.
+	for (int32_t i = 0; i < clip->noteRows.getNumElements(); i++) {
+		NoteRow* noteRow = clip->noteRows.getElement(i);
+		if (noteRow->drum == nullptr || noteRow->drum->type != DrumType::SOUND
+		    || !static_cast<SoundDrum*>(noteRow->drum)->isElixir()) {
+			continue;
+		}
+		char memory[MODEL_STACK_MAX_SIZE];
+		ModelStackWithAutoParam* withParam = elixirRowParam(memory, clip, i, noteRow, p);
+		if (withParam == nullptr) {
+			continue;
+		}
+		const params::Kind kind = withParam->paramCollection->getParamKind();
+		const int32_t value = withParam->autoParam->getValuePossiblyAtPos(modPos, withParam);
+		const int32_t knobPos = withParam->paramCollection->paramValueToKnobPos(value, withParam);
+		const int32_t newKnobPos = calculateKnobPosForModEncoderTurn(kind, knobPos, offset);
+		if (noteRow->drum == selected) {
+			displayModEncoderValuePopup(kind, withParam->paramId, newKnobPos);
+		}
+		if (newKnobPos == knobPos) {
+			continue;
+		}
+		// As a single row's knob does (modEncoderAction_existentParam): Temp Hold writes around the
+		// automation and remembers where each row was, so letting go of SHIFT puts every row back.
+		// The owner is read before the nulling below - it is how Temp Hold finds the row again.
+		TimelineCounter* ownerTimelineCounter = withParam->getTimelineCounterAllowNull();
+		if (tempHolding || !withParam->paramCollection->doesParamIdAllowAutomation(withParam)) {
+			withParam->setTimelineCounter(nullptr);
+		}
+		if (tempHolding) {
+			temp_hold::tempHold.beginIfNeeded();
+			temp_hold::tempHold.noteParam(withParam, value, ownerTimelineCounter);
+		}
+		else {
+			temp_hold::tempHold.dropGlide(withParam, ownerTimelineCounter);
+		}
+		const int32_t newValue = withParam->paramCollection->knobPosToParamValue(newKnobPos, withParam);
+		withParam->autoParam->setValuePossiblyForRegion(newValue, withParam, modPos, modLength);
+	}
+	setKnobIndicatorLevel(whichModEncoder);
+	return true;
+}
+
+void View::knobLayerCC(MIDICable& cable, int32_t index, int32_t ccNumber, int32_t ccValue) {
+	(void)cable;
+	(void)ccNumber;
+	ModControllable* modControllable = activeModControllableModelStack.modControllable;
+	if (modControllable == nullptr || index < 0 || index >= 2 * kNumModButtons) {
+		return;
+	}
+	uint8_t* modKnobMode = modControllable->getModKnobMode();
+	if (modKnobMode == nullptr) {
+		return;
+	}
+	const int32_t whichModEncoder = (index % 2 == 0) ? 1 : 0; // 1 is the top knob
+	const uint8_t savedMode = *modKnobMode;
+	*modKnobMode = index / 2;
+
+	// ccValue is a relative turn. Turned as a hand would turn it, so AFFECT ENTIRE, Temp Hold, Track Edit and the
+	// popup all apply, and the value moves on from wherever it is.
+	modEncoderAction(whichModEncoder, ccValue);
+
+	*modKnobMode = savedMode;
+	setKnobIndicatorLevels();
+}
+
+int32_t View::knobLayerValue(int32_t index) {
+	ModControllable* modControllable = activeModControllableModelStack.modControllable;
+	if (modControllable == nullptr || index < 0 || index >= 2 * kNumModButtons) {
+		return -1;
+	}
+	uint8_t* modKnobMode = modControllable->getModKnobMode();
+	if (modKnobMode == nullptr) {
+		return -1;
+	}
+	const int32_t whichModEncoder = (index % 2 == 0) ? 1 : 0;
+	const uint8_t savedMode = *modKnobMode;
+	*modKnobMode = index / 2;
+	int32_t result = -1;
+	char elixirMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithAutoParam* withParam = knobLayerReadParam(whichModEncoder, elixirMemory);
+	if (withParam != nullptr) {
+		bool known = true;
+		int32_t knobPos = 0;
+		if (withParam->autoParam != nullptr) {
+			const int32_t value = withParam->autoParam->getValuePossiblyAtPos(modPos, withParam);
+			knobPos = withParam->paramCollection->paramValueToKnobPos(value, withParam);
+		}
+		else if (withParam->paramId == 255 && withParam->paramCollection == nullptr
+		         && withParam->modControllable != nullptr) {
+			// A MIDI kit row knob whose param isn't created yet: where the knob was last sent (what the created
+			// param held).
+			knobPos = withParam->modControllable->getKnobPosForNonExistentParam(whichModEncoder, withParam);
+		}
+		else if (withParam->paramId != 255 && withParam->paramCollection != nullptr) {
+			// Not created yet (a patch cable, a MIDI CC): where it will start once a turn creates it - amount /
+			// value 0 - which is what this showed when the lookup created it on the spot.
+			knobPos = withParam->paramCollection->paramValueToKnobPos(0, withParam);
+		}
+		else {
+			known = false; // controls nothing (paramId 255 on a song / kit / audio clip: shown nothing, as before)
+		}
+		if (known) {
+			result = std::clamp<int32_t>(knobPos + 64, 0, 127);
+		}
+	}
+	*modKnobMode = savedMode;
+	return result;
+}
+
+const char* View::knobLayerName(int32_t index) {
+	ModControllable* modControllable = activeModControllableModelStack.modControllable;
+	if (modControllable == nullptr || index < 0 || index >= 2 * kNumModButtons) {
+		return nullptr;
+	}
+	uint8_t* modKnobMode = modControllable->getModKnobMode();
+	if (modKnobMode == nullptr) {
+		return nullptr;
+	}
+	const int32_t whichModEncoder = (index % 2 == 0) ? 1 : 0;
+	const uint8_t savedMode = *modKnobMode;
+	*modKnobMode = index / 2;
+	const char* name = nullptr;
+	char elixirMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithAutoParam* withParam = knobLayerReadParam(whichModEncoder, elixirMemory);
+	if (withParam != nullptr && withParam->autoParam != nullptr) {
+		const params::Kind kind = withParam->paramCollection->getParamKind();
+		if (kind == params::Kind::PATCHED || kind == params::Kind::UNPATCHED_SOUND
+		    || kind == params::Kind::UNPATCHED_GLOBAL) {
+			name = getParamDisplayName(kind, withParam->paramId, (ModControllableAudio*)modControllable);
+			if (name == l10n::get(l10n::String::STRING_FOR_NONE)) {
+				name = nullptr;
+			}
+		}
+	}
+	*modKnobMode = savedMode;
+	return name;
+}
+
+// The Knob Layer reads all sixteen knob positions every 50 ms (value and name). That must not change the song
+// (fix #18, review 12.2): getModelStackWithParam() is the TURNING lookup - it clones the clip when arrangement
+// recording is on, and creates what the knob points at (a zero-amount patch cable on a Sound: Sidechain -> Reverb
+// send, LFO1 -> Pitch; a CC param on a MIDI clip or MIDI kit row), all of which got saved into the song just by
+// opening a clip. This is the read-only lookup the knob LEDs use. Turning a knob still goes through
+// modEncoderAction(), which clones and creates exactly as stock does.
+ModelStackWithAutoParam* View::knobLayerReadParam(int32_t whichModEncoder, char* memory) {
+	ModelStackWithAutoParam* withParam = elixirAffectEntireIndicatorParam(whichModEncoder, memory);
+	if (withParam == nullptr) {
+		withParam = activeModControllableModelStack.modControllable->getExistingParamFromModEncoder(
+		    whichModEncoder, &activeModControllableModelStack);
+	}
+	return withParam;
+}
+
+void View::knobLayerTitle(char* out, int32_t size) {
+	ModControllable* modControllable = activeModControllableModelStack.modControllable;
+	const char* title = "";
+	if (modControllable != nullptr && modControllable->isSong()) {
+		title = "SONG";
+	}
+	else if (Output* output = getCurrentOutput()) {
+		title = output->name.get();
+	}
+	std::strncpy(out, title, size - 1);
+	out[size - 1] = '\0';
 }
 
 void View::modEncoderAction_nonExistentParam(int32_t whichModEncoder, int32_t offset,
@@ -875,6 +1222,11 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 	int32_t value = modelStackWithParam->autoParam->getValuePossiblyAtPos(modPos, modelStackWithParam);
 	int32_t knobPos = modelStackWithParam->paramCollection->paramValueToKnobPos(value, modelStackWithParam);
 	int32_t newKnobPos = calculateKnobPosForModEncoderTurn(kind, knobPos, offset);
+
+	// MIDI Row Knobs: a MIDI kit row's knob automation. Its paramId is a knob index, not a CC, so it gets the
+	// row's own popup and stays out of MIDI Follow feedback.
+	const bool isMidiRowKnob =
+	    (kind == params::Kind::MIDI) && MIDIDrum::rowKnobCollection(modelStackWithParam->paramManager) != nullptr;
 
 	// MORPH SLOT steps a whole slot per click and names the slot instead of showing a number.
 	// Snapping from the slot the knob is currently in means a value left between detents by
@@ -919,7 +1271,11 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 		morph.showEnd(newKnobPos >= 64);
 	}
 
-	if (!isMorphSlot && !isMorphEnd && !editingParamInPerformanceView && !editingParamInMenu && !inSongBrowser) {
+	if (isMidiRowKnob) {
+		static_cast<MIDIDrum*>(modelStackWithParam->modControllable)
+		    ->showKnobPopup(modelStackWithParam->paramId, newKnobPos + 64);
+	}
+	else if (!isMorphSlot && !isMorphEnd && !editingParamInPerformanceView && !editingParamInMenu && !inSongBrowser) {
 		PatchSource source1 = PatchSource::NONE;
 		PatchSource source2 = PatchSource::NONE;
 		if (kind == params::Kind::PATCH_CABLE) {
@@ -939,7 +1295,9 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 
 	// midi follow and midi feedback enabled
 	// re-send midi cc because learned parameter value has changed
-	sendMidiFollowFeedback(modelStackWithParam, newKnobPos);
+	if (!isMidiRowKnob) {
+		sendMidiFollowFeedback(modelStackWithParam, newKnobPos);
+	}
 
 	char newModelStackMemory[MODEL_STACK_MAX_SIZE];
 
@@ -948,6 +1306,8 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 	// this a temp twist would carve a real curve into the clip and the restore would carve a second
 	// one over the top - the opposite of what the feature is for. See modulation/temp_hold.h.
 	const bool tempHolding = deluge::modulation::temp_hold::TempHold::shouldCapture();
+	// Read before the hack below nulls it on the copy: Temp Hold identifies what changed by its owner.
+	TimelineCounter* ownerTimelineCounter = modelStackWithParam->getTimelineCounterAllowNull();
 
 	// Hack to make it so stutter can't be automated
 	if (modelStackWithParam->timelineCounterIsSet()
@@ -959,7 +1319,7 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 
 	if (!tempHolding) {
 		// Turning a knob by hand while a released hold is still gliding it back: the hand wins.
-		deluge::modulation::temp_hold::tempHold.dropGlide(modelStackWithParam->autoParam);
+		deluge::modulation::temp_hold::tempHold.dropGlide(modelStackWithParam, ownerTimelineCounter);
 	}
 
 	if (tempHolding) {
@@ -967,7 +1327,7 @@ void View::modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offse
 		// should write through. `value` is what this param held before this turn, read at the top
 		// of this function - which is the value the user gets back, however many turns follow.
 		deluge::modulation::temp_hold::tempHold.beginIfNeeded();
-		deluge::modulation::temp_hold::tempHold.noteParam(modelStackWithParam, value);
+		deluge::modulation::temp_hold::tempHold.noteParam(modelStackWithParam, value, ownerTimelineCounter);
 	}
 
 	int32_t newValue = modelStackWithParam->paramCollection->knobPosToParamValue(newKnobPos, modelStackWithParam);
@@ -1064,7 +1424,12 @@ ModelStackWithAutoParam* View::getModelStackWithParam(int32_t whichModEncoder, b
 // used to get name of parameter assigned to mod encoder
 void View::getParameterNameFromModEncoder(int32_t whichModEncoder, char* parameterName) {
 	bool noteTailsAllowedBefore;
-	ModelStackWithAutoParam* modelStackWithParam = getModelStackWithParam(whichModEncoder, noteTailsAllowedBefore);
+	// AFFECT ENTIRE with an Elixir row selected: an Elixir knob is named after what it turns.
+	char elixirMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithAutoParam* modelStackWithParam = elixirAffectEntireIndicatorParam(whichModEncoder, elixirMemory);
+	if (modelStackWithParam == nullptr) {
+		modelStackWithParam = getModelStackWithParam(whichModEncoder, noteTailsAllowedBefore);
+	}
 	if (modelStackWithParam && modelStackWithParam->autoParam) {
 		params::Kind kind = modelStackWithParam->paramCollection->getParamKind();
 
@@ -1375,6 +1740,13 @@ int32_t View::calculateKnobPosForDisplay(params::Kind kind, int32_t paramID, int
 		return knobPos;
 	}
 
+	// Elixir's gold knobs read in the LXR's 0..127, the same numbers as the Elixir menu.
+	if (isParamElixirKnob(kind, paramID)
+	    || isParamElixirMacro(kind, paramID,
+	                          static_cast<ModControllableAudio*>(activeModControllableModelStack.modControllable))) {
+		return static_cast<int32_t>(std::round(static_cast<float>(knobPos) * (127.f / 128.f)));
+	}
+
 	float knobPosFloat = static_cast<float>(knobPos);
 	float knobPosOffsetFloat = static_cast<float>(kKnobPosOffset);
 	float maxKnobPosFloat = static_cast<float>(kMaxKnobPos);
@@ -1449,6 +1821,25 @@ void View::modEncoderButtonAction_deleteAutomation(uint8_t whichModEncoder) {
 }
 
 void View::modEncoderButtonAction_changeModControllable(uint8_t whichModEncoder, bool on) {
+	// AFFECT ENTIRE with an Elixir row selected: a press on its Filter knob steps every Elixir row's
+	// LXR filter type on together (the kit's own press would do nothing here).
+	{
+		InstrumentClip* clip;
+		SoundDrum* selected;
+		int32_t p;
+		if (elixirAffectEntireTarget(whichModEncoder, clip, selected, p)
+		    && (p == params::UNPATCHED_START + params::UNPATCHED_SOUND_ELIXIR_CUTOFF
+		        || p == params::UNPATCHED_START + params::UNPATCHED_SOUND_ELIXIR_RESONANCE)) {
+			if (on) {
+				deluge::gui::menu_item::elixir::cycleFilterType(*selected, static_cast<Kit*>(clip->output));
+				instrumentBeenEdited();
+				if (getCurrentUI() == &soundEditor) {
+					soundEditor.getCurrentMenuItem()->readValueAgain();
+				}
+			}
+			return;
+		}
+	}
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	copyModelStack(modelStackMemory, &activeModControllableModelStack, sizeof(ModelStackWithThreeMainThings));
 	ModelStackWithThreeMainThings* modelStack = (ModelStackWithThreeMainThings*)modelStackMemory;
@@ -1489,11 +1880,16 @@ void View::setKnobIndicatorLevels() {
 }
 
 void View::setKnobIndicatorLevel(uint8_t whichModEncoder) {
+	// AFFECT ENTIRE with an Elixir row selected: an Elixir knob shows that row's value, which is what it turns.
+	char elixirMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithAutoParam* modelStackWithParam = elixirAffectEntireIndicatorParam(whichModEncoder, elixirMemory);
+
 	// timelineCounter and paramManager could be NULL - if the user is holding down an audition pad in Arranger,
 	// and that Output has no Clips. Especially if it's a MIDIInstrument (no ParamManager).
-	ModelStackWithAutoParam* modelStackWithParam =
-	    activeModControllableModelStack.modControllable->getParamFromModEncoder(
-	        whichModEncoder, &activeModControllableModelStack, false);
+	if (modelStackWithParam == nullptr) {
+		modelStackWithParam = activeModControllableModelStack.modControllable->getParamFromModEncoder(
+		    whichModEncoder, &activeModControllableModelStack, false);
+	}
 
 	int32_t knobPos;
 	bool isBipolar = false;
@@ -1625,18 +2021,44 @@ void View::modButtonAction(uint8_t whichButton, bool on) {
 				// knows the mod button parameter context
 				*activeModControllableModelStack.modControllable->getModKnobMode() = whichButton;
 
-				activeModControllableModelStack.modControllable->modButtonAction(
-				    whichButton, true, (ParamManagerForTimeline*)activeModControllableModelStack.paramManager);
+				if (!elixirAffectEntireModButton(whichButton, true)) {
+					activeModControllableModelStack.modControllable->modButtonAction(
+					    whichButton, true, (ParamManagerForTimeline*)activeModControllableModelStack.paramManager);
+				}
 
 				setKnobIndicatorLevels();
 				setModLedStates();
 			}
 		}
-		else {
+		else if (!elixirAffectEntireModButton(whichButton, false)) {
 			activeModControllableModelStack.modControllable->modButtonAction(
 			    whichButton, false, (ParamManagerForTimeline*)activeModControllableModelStack.paramManager);
 		}
 	}
+}
+
+bool View::elixirAffectEntireModButton(uint8_t whichButton, bool on) {
+	// AFFECT ENTIRE with an Elixir row selected: a button whose knobs are Elixir's (filter, envelope,
+	// LFO, fill / pitch, tone / drive) shows the row's names, not the kit's (Mod FX, bitcrush ...).
+	InstrumentClip* clip;
+	SoundDrum* selected;
+	int32_t p;
+	bool anyElixir = false;
+	for (int32_t w = 0; w < kNumPhysicalModKnobs; w++) {
+		if (elixirAffectEntireTarget(w, clip, selected, p)) {
+			anyElixir = true;
+		}
+	}
+	if (!anyElixir) {
+		return false;
+	}
+	NoteRow* noteRow = clip->getNoteRowForDrum(selected);
+	if (noteRow == nullptr) {
+		return false;
+	}
+	*selected->getModKnobMode() = whichButton;
+	selected->modButtonAction(whichButton, on, &noteRow->paramManager);
+	return true;
 }
 
 void View::setModLedStates() {
@@ -1795,7 +2217,8 @@ int32_t View::getModKnobMode() {
 
 void View::notifyParamAutomationOccurred(ParamManager* paramManager, bool updateModLevels) {
 	if (paramManager == activeModControllableModelStack.paramManager
-	    || (getCurrentUI() == &soundEditor && paramManager == soundEditor.currentParamManager)) {
+	    || (getCurrentUI() == &soundEditor && paramManager == soundEditor.currentParamManager)
+	    || isAffectEntireElixirRowParams(paramManager)) {
 
 		// If timer wasn't set yet, set it now
 		if (!uiTimerManager.isTimerSet(TimerName::DISPLAY_AUTOMATION)) {

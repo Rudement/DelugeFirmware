@@ -69,6 +69,10 @@ public:
 	/// released — see the implementation.
 	bool flush(const MidiFxContext& context, ArpReturnInstruction& instruction) override;
 
+	/// Picks up the output channel for note-offs scheduled in onNoteEvent, which ran before the
+	/// note was sent and so could only copy MIDI_CHANNEL_NONE.
+	void onNoteOnDispatched(const ArpNote& note) override;
+
 private:
 	/// A note-off waiting for its tick.
 	///
@@ -84,7 +88,19 @@ private:
 		/// note-off must therefore be suppressed. Also means this effect is now the only thing
 		/// that will ever release the note — see flush().
 		bool holdingPastWrittenEnd;
+		/// Scheduled from a note that had not been sent yet, so outputMemberChannel is still a
+		/// placeholder. Cleared when onNoteOnDispatched fills in the channel the instrument chose.
+		bool awaitingChannel;
+		/// Scheduled since the last tick() visit. The note started at the clip's current position
+		/// (processCurrentPos runs before the tick), so the time since the previous visit is not its
+		/// time, and a rewind on this visit is the loop point it was played on, not one it
+		/// outlived (review 2.3).
+		bool fresh;
 		bool active;
+		/// Note-offs for this pitch swallowed while it was held (fix #31): its own written-end note-off, and any from
+		/// a Delay echo or Retrig hit of the same pitch. Each stands for a note-on that went out, so the release sends
+		/// that many note-offs (at least one) - MIDI gear that stacks same-key note-ons needs every one.
+		uint8_t swallowed;
 	};
 
 	/// Deliberately generous: a chord of held notes plus a fast sequence. Overflow drops the
@@ -97,10 +113,13 @@ private:
 	/// than holed.
 	void swallowNoteOffsForHeldNotes(ArpReturnInstruction& instruction);
 
+	/// Writes `p`'s note-off(s) into the free tail of `instruction` (from `emitted`) and frees the entry. Returns false
+	/// if the instruction ran out of room first; the entry then stays active with what it still owes.
+	static bool emitOwed(PendingOff& p, ArpReturnInstruction& instruction, uint32_t& emitted);
+
 	std::array<PendingOff, kMaxPendingOffs> pending_{};
 
-	uint32_t lastClipPos_{0};
-	bool havePos_{false};
+	TickClock clock_;
 };
 
 } // namespace deluge::modulation::midi_fx

@@ -370,12 +370,38 @@ enum class OscType : uint8_t {
 	// break saved songs -- but the option-list index arithmetic in
 	// gui/menu_item/osc/type.h depends on this position.
 	PLAITS,
+	// Elixir Drums: the Erica Synths LXR-02's drum voices (dsp/elixir). Same placement rule as
+	// PLAITS above: after it, before the input types; files store osc types by name.
+	ELIXIR,
+	// Extra single-cycle shapes (Rudement). Same placement rule as PLAITS above: before the input
+	// types, saved by name. HALF_SINE..CZ_SAW_PULSE are band-limited tables (dsp/oscillators/
+	// osc_shapes.h, in that order); CZ_RESONANT is computed live, its resonance set by the PW param.
+	HALF_SINE,
+	PARABOLA,
+	TRAPEZOID,
+	SHARK_FIN,
+	CZ_SAW_PULSE,
+	CZ_RESONANT,
 	INPUT_L,
 	INPUT_R,
 	INPUT_STEREO,
 };
 
 constexpr OscType kLastRingmoddableOscType = OscType::WAVETABLE;
+
+/// The extra shapes that render from band-limited tables (see dsp/oscillators/osc_shapes.h).
+constexpr bool isTableOscShape(OscType type) {
+	return type >= OscType::HALF_SINE && type <= OscType::CZ_SAW_PULSE;
+}
+/// All the extra shapes (table ones + CZ resonant). They render like the stock waves, so they work in
+/// ring mod and with osc sync too.
+constexpr bool isExtraOscShape(OscType type) {
+	return type >= OscType::HALF_SINE && type <= OscType::CZ_RESONANT;
+}
+/// Ring mod takes the stock waves up to wavetable, plus the extra shapes (which sit later in the enum).
+constexpr bool isRingModdableOscType(OscType type) {
+	return type <= kLastRingmoddableOscType || isExtraOscShape(type);
+}
 
 /// Mutable Instruments Plaits: 24 synthesis models, in upstream's registration
 /// order (plaits/dsp/voice.cc). Indices 0-7 are the models added in Plaits
@@ -414,9 +440,13 @@ enum class LFOType : uint8_t {
 	SAMPLE_AND_HOLD,
 	RANDOM_WALK,
 	WARBLER,
+	// Rudement: shapes from the LXR-02 LFO. Appended so saved songs keep their meaning.
+	SAW_DOWN,
+	EXP_UP,
+	EXP_DOWN,
 };
 
-constexpr int32_t kNumLFOTypes = util::to_underlying(LFOType::WARBLER) + 1;
+constexpr int32_t kNumLFOTypes = util::to_underlying(LFOType::EXP_DOWN) + 1;
 
 enum class ModFXType : uint8_t {
 	NONE,
@@ -1120,7 +1150,11 @@ enum class IndependentNoteRowLengthIncrease {
 // From FatFS - we need access to this:
 constexpr int32_t DIR_FileSize = 28 /* File size (DWORD) */;
 
-constexpr int32_t kMaxNumUnsignedIntegerstoRepAllParams = 2;
+// Words of 32 bits in each ParamCollectionSummary bitmask. Must cover the largest param set: the fork's
+// unpatched params run to 77 (kMaxNumUnpatchedParams), which needs 3 words. With only 2, the third word
+// written by resetInterpolationRecord() landed on the NEXT summary's paramCollection pointer (E411
+// "summaries[1] is NULL"). Checked by static_asserts in modulation/params/param.h.
+constexpr int32_t kMaxNumUnsignedIntegerstoRepAllParams = 3;
 
 constexpr int32_t kDefaultCalculateRootNote = std::numeric_limits<int32_t>::max();
 

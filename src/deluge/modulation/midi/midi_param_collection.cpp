@@ -23,7 +23,10 @@
 #include "model/clip/instrument_clip.h"
 #include "model/instrument/instrument.h"
 #include "model/instrument/midi_instrument.h"
+#include "model/drum/midi_drum.h"
+#include "model/clip/clip.h"
 #include "model/model_stack.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
 #include "modulation/midi/midi_param.h"
 #include "processing/engines/audio_engine.h"
@@ -287,6 +290,27 @@ void MIDIParamCollection::notifyParamModifiedInSomeWay(ModelStackWithAutoParam c
 
 	ParamCollection::notifyParamModifiedInSomeWay(modelStack, oldValue, automationChanged, automatedBefore,
 	                                              automatedNow);
+
+	// MIDI Row Knobs: a kit row's knob automation. The ModControllable is the row's MIDIDrum, never a MIDIInstrument.
+	if (isRowKnobs) {
+		MIDIDrum* drum = static_cast<MIDIDrum*>(modelStack->modControllable);
+		// Switched off in Community Features: the row's knob automation is kept (and saved) but sends nothing,
+		// as stock MIDI rows have no knobs. It plays again the moment the switch is On.
+		if (drum == nullptr || !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::MidiRowKnobs)) {
+			return;
+		}
+		int32_t newCC = autoparamValueToCC(modelStack->autoParam->getCurrentValue()) + 64;
+		if (newCC == autoparamValueToCC(oldValue) + 64) {
+			return;
+		}
+		TimelineCounter* timelineCounter = modelStack->getTimelineCounterAllowNull();
+		if (timelineCounter != nullptr
+		    && !modelStack->song->isOutputActiveInArrangement(static_cast<Clip*>(timelineCounter)->output)) {
+			return;
+		}
+		drum->sendKnobFromAutomation(modelStack->paramId, newCC);
+		return;
+	}
 
 	if (modelStack->song->isOutputActiveInArrangement((MIDIInstrument*)modelStack->modControllable)) {
 		auto new_v = modelStack->autoParam->getCurrentValue();

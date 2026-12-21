@@ -16,12 +16,100 @@
  */
 #include "oscillator.h"
 #include "basic_waves.h"
+#include "osc_shapes.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/render_wave.h"
 #include "storage/wave_table/wave_table.h"
 #include "util/fixedpoint.h"
+#include <cmath>
 
 namespace deluge::dsp {
+
+/// Casio CZ "resonance" wave (Rudement). Each cycle is a sine at k times the note's frequency, faded
+/// out by a falling ramp over the cycle, so the sine restarts from silence every cycle: a saw-like
+/// buzz with a formant peak at k x the note. The PW param sets k: -max = 1, 0 = 4, +max = 16
+/// (exponential). k is held below ~12 kHz. Both ends of each cycle are at 0, so there is no jump; the
+/// kink where the sine restarts is rounded off over the first 8 samples of each cycle (smoothstep fade-in),
+/// which keeps aliasing 15-25 dB lower. Output is at the saw tables' level (2^30 = full scale).
+/// Returns the phase after the last sample.
+[[gnu::noinline]] static uint32_t renderCzResonant(int32_t amplitude, int32_t* bufferStart, int32_t* bufferEnd,
+                                                   uint32_t phase, uint32_t phaseIncrement, uint32_t pulseWidth,
+                                                   bool applyAmplitude, int32_t amplitudeIncrement, bool doOscSync,
+                                                   uint32_t resetterPhase, uint32_t resetterPhaseIncrement,
+                                                   uint32_t retriggerPhase) {
+	const float pw = (float)(int32_t)pulseWidth * (1.0f / 2147483648.0f); // -1 .. 1
+	float k = 4.0f * exp2f(2.0f * pw);
+	const float noteHz = (float)phaseIncrement * (float)(kSampleRate / 4294967296.0);
+	if (noteHz > 0.0f) {
+		k = std::min(k, 12000.0f / noteHz);
+	}
+	k = std::max(k, 1.0f);
+	const uint32_t kQ16 = (uint32_t)(k * 65536.0f);
+
+	// Fade-in over the first 8 samples of each cycle (the whole cycle if that's shorter).
+	constexpr uint32_t kFadeSamples = 8;
+	const uint32_t fadePhase =
+	    (phaseIncrement >= (0xFFFFFFFFu / kFadeSamples)) ? 0xFFFFFFFFu : phaseIncrement * kFadeSamples;
+	const float fadeScale = 1.0f / (float)fadePhase;
+
+	// Average level of one cycle, which we subtract so there's no DC: sin(a t)(1 - t), a = 2 pi k, comes to
+	// 1/a - sin(a)/a^2, minus what the fade-in takes away (8-point midpoint sum over the fade).
+	const float a = 6.28318530718f * k;
+	float dc = 1.0f / a - sinf(a) / (a * a);
+	{
+		const float fadeLength = (float)fadePhase * (1.0f / 4294967296.0f); // fraction of the cycle
+		float removed = 0.0f;
+		for (int32_t i = 0; i < 8; i++) {
+			const float x = ((float)i + 0.5f) * 0.125f;
+			const float t = x * fadeLength;
+			const float sine = (float)getSine((uint32_t)(t * k * 4294967296.0f)) * (1.0f / 2147483648.0f);
+			removed += sine * (1.0f - t) * (1.0f - x * x * (3.0f - 2.0f * x));
+		}
+		dc -= removed * fadeLength * 0.125f;
+	}
+	const int32_t dcQ30 = (int32_t)(dc * 1073741824.0f);
+	constexpr int32_t gainQ31 = 1518500250; // sqrt(2) / 2: brings it to the stock saw's loudness (x2 below)
+
+	int32_t resetterDivideByPhaseIncrement = 0;
+	if (doOscSync) {
+		resetterDivideByPhaseIncrement = (uint32_t)2147483648u / (uint16_t)((resetterPhaseIncrement + 65535) >> 16);
+	}
+
+	int32_t amplitudeNow = amplitude << 1;
+	amplitudeIncrement <<= 1;
+	uint32_t resetterPhaseNow = resetterPhase;
+	int32_t* thisSample = bufferStart;
+	do {
+		phase += phaseIncrement;
+		if (doOscSync) {
+			resetterPhaseNow += resetterPhaseIncrement;
+			if (resetterPhaseNow < resetterPhaseIncrement) {
+				phase = (multiply_32x32_rshift32(multiply_32x32_rshift32(resetterPhaseNow, phaseIncrement),
+				                                 resetterDivideByPhaseIncrement)
+				         << 17)
+				        + 1 + retriggerPhase;
+			}
+		}
+		const uint32_t resonantPhase = (uint32_t)(((uint64_t)phase * kQ16) >> 16);
+		int32_t window = (int32_t)(~phase >> 1); // 1 - t, Q31
+		if (phase < fadePhase) [[unlikely]] {
+			const float x = (float)phase * fadeScale;
+			window = (int32_t)((float)window * (x * x * (3.0f - 2.0f * x)));
+		}
+		int32_t value = multiply_32x32_rshift32(getSine(resonantPhase), window) - dcQ30; // Q30
+		value = multiply_32x32_rshift32(value, gainQ31) << 2;                            // x sqrt(2)
+
+		if (applyAmplitude) {
+			amplitudeNow += amplitudeIncrement;
+			*thisSample = multiply_accumulate_32x32_rshift32_rounded(*thisSample, value, amplitudeNow);
+		}
+		else {
+			*thisSample = value;
+		}
+	} while (++thisSample != bufferEnd);
+	return phase;
+}
+
 PLACE_INTERNAL_FRUNK int32_t oscSyncRenderingBuffer[SSI_TX_BUFFER_NUM_SAMPLES + 4]
     __attribute__((aligned(CACHE_LINE_SIZE)));
 __attribute__((optimize("unroll-loops"))) void
@@ -35,6 +123,16 @@ Oscillator::renderOsc(OscType type, int32_t amplitude, int32_t* bufferStart, int
 	// incrementing the startPhase once
 	uint32_t phase = *startPhase;
 	*startPhase += phaseIncrement * numSamples;
+
+	if (type == OscType::CZ_RESONANT) {
+		// Its PW param is the resonance, so none of the pulse-width handling below applies.
+		phase = renderCzResonant(amplitude, bufferStart, bufferEnd, phase, phaseIncrement, pulseWidth, applyAmplitude,
+		                         amplitudeIncrement, doOscSync, resetterPhase, resetterPhaseIncrement, retriggerPhase);
+		if (doOscSync) {
+			*startPhase = phase;
+		}
+		return;
+	}
 
 	bool doPulseWave = false;
 
@@ -458,6 +556,15 @@ doSaw:
 
 		else if (type == OscType::ANALOG_SAW_2) {
 			table = dsp::analogSawTables[tableNumber];
+		}
+
+		else if (isTableOscShape(type)) {
+			// Extra shapes: band-limited tables, same pitch ranges as the saw tables, but each range's
+			// table has its own size.
+			const OscShapeTables& shape =
+			    *oscShapeTables[util::to_underlying(type) - util::to_underlying(OscType::HALF_SINE)];
+			table = shape.tables[tableNumber];
+			tableSizeMagnitude = shape.sizeMagnitudes[tableNumber];
 		}
 
 		else if (type == OscType::ANALOG_SQUARE) {

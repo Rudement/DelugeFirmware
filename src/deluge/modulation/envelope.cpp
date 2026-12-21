@@ -26,6 +26,26 @@ namespace params = deluge::modulation::params;
 Envelope::Envelope() {
 }
 
+namespace {
+// LXR-02 slope curve (SlopeEg2.c): (1+k)v / (1+k|v|), v in 0..1.
+inline float lxrSlope(float v, float k) {
+	return (1.f + k) * v / (1.f + k * v);
+}
+constexpr float kShapeSnapK = -0.974f; // LXR slope amount -0.95
+constexpr float kShapeHeldK = 18.f;    // LXR slope amount +0.9
+
+/// Blend a stock falling curve (Q31, 1 -> 0) toward the LXR curve at linear progress p (0..1).
+inline int32_t shapeFall(int32_t stock, uint32_t pos, int8_t shape) {
+	float p = static_cast<float>(pos) * (1.f / 8388608.f);
+	float w = static_cast<float>(shape < 0 ? -shape : shape) * (1.f / 50.f);
+	float target = lxrSlope(1.f - p, shape > 0 ? kShapeSnapK : kShapeHeldK);
+	float stockF = static_cast<float>(stock) * (1.f / 2147483648.f);
+	float v = stockF + (target - stockF) * w;
+	v = std::clamp(v, 0.f, 0.99999994f);
+	return static_cast<int32_t>(v * 2147483648.f);
+}
+} // namespace
+
 int32_t Envelope::render(uint32_t numSamples, uint32_t attack, uint32_t decay, uint32_t sustain, uint32_t release,
                          const uint16_t* releaseTable) {
 
@@ -40,13 +60,34 @@ considerEnvelopeStage:
 			goto considerEnvelopeStage;
 		}
 		// lastValue = pos << 8;
-		lastValue = 2147483647 - getDecay4(pos, 23); // Makes curved attack
+		if (shape == 0) {
+			lastValue = 2147483647 - getDecay4(pos, 23); // Makes curved attack
+		}
+		else {
+			// Rise = mirror of a fall: 1 - fall(1 - p)
+			lastValue = 2147483647 - shapeFall(getDecay4(pos, 23), pos, shape);
+		}
 		lastValue = std::max(lastValue, (int32_t)1);
 		break;
-		// TODO: this would be cool
-		//	case EnvelopeStage::HOLD:
-		//		lastValue = 2147483647;
-		//		break;
+
+	// Rudement: HOLD (never used by stock) is the LXR-style Repeat stage. Short bursts from full,
+	// each falling at the attack rate, then the normal decay from full.
+	case EnvelopeStage::HOLD:
+		pos += attack * numSamples;
+		if (pos >= 8388608) {
+			pos = 0;
+			if (repeatsLeft > 1) {
+				repeatsLeft--;
+				lastValue = 2147483647;
+				break;
+			}
+			repeatsLeft = 0;
+			setState(EnvelopeStage::DECAY);
+			goto considerEnvelopeStage;
+		}
+		lastValue = (shape == 0) ? getDecay8(pos, 23) : shapeFall(getDecay8(pos, 23), pos, shape);
+		lastValue = std::max(lastValue, (int32_t)1);
+		break;
 	case EnvelopeStage::DECAY:
 		// otherwise modulating sustain with aftertouch causes un smoothed jumps downstream because params don't smooth
 		// the envelope value and envelopes are rendered before other params are  calculated (including the envelopes
@@ -55,7 +96,10 @@ considerEnvelopeStage:
 		// a huge difference since we'd usually need to smooth it anyway
 
 		smoothedSustain = add_saturate(smoothedSustain, numSamples * (((int32_t)sustain - smoothedSustain) >> 9));
-		lastValue = smoothedSustain + multiply_32x32_rshift32(getDecay8(pos, 23), 2147483647 - smoothedSustain) * 2;
+		{
+			int32_t fall = (shape == 0) ? getDecay8(pos, 23) : shapeFall(getDecay8(pos, 23), pos, shape);
+			lastValue = smoothedSustain + multiply_32x32_rshift32(fall, 2147483647 - smoothedSustain) * 2;
+		}
 
 		pos += decay * numSamples;
 
@@ -87,7 +131,13 @@ considerEnvelopeStage:
 		// int32_t thisValue = multiply_32x32_rshift32(getDecay8(pos, 23), lastValue) << 1;
 		// int32_t negativePos = (8388608 - pos) >> 13;
 		// int32_t thisValue = multiply_32x32_rshift32(negativePos * negativePos * negativePos, lastValue) << 2;
-		lastValue = multiply_32x32_rshift32(interpolateTable(pos, 23, releaseTable), lastValuePreCurrentStage) << 1;
+		{
+			int32_t fall = interpolateTable(pos, 23, releaseTable);
+			if (shape != 0) {
+				fall = shapeFall(fall, pos, shape);
+			}
+			lastValue = multiply_32x32_rshift32(fall, lastValuePreCurrentStage) << 1;
+		}
 		break;
 
 	case EnvelopeStage::FAST_RELEASE:
@@ -122,7 +172,14 @@ int32_t Envelope::noteOn(bool directlyToDecay, int32_t sustain) {
 	smoothedSustain = sustain;
 	ignoredNoteOff = false;
 	pos = 0;
-	if (!directlyToDecay) {
+	repeatsLeft = 0;
+	if (repeat > 0) {
+		// LXR clap-style: start at full and burst, no attack
+		repeatsLeft = repeat;
+		setState(EnvelopeStage::HOLD);
+		lastValue = 2147483647;
+	}
+	else if (!directlyToDecay) {
 		setState(EnvelopeStage::ATTACK);
 		lastValue = 0;
 	}
@@ -138,6 +195,8 @@ int32_t Envelope::noteOn(uint8_t envelopeIndex, Sound* sound, Voice* voice) {
 	int32_t attack = voice->paramFinalValues[params::LOCAL_ENV_0_ATTACK + envelopeIndex];
 	int32_t sustain = voice->paramFinalValues[params::LOCAL_ENV_0_SUSTAIN + envelopeIndex];
 	bool directlyToDecay = (attack > 245632);
+	shape = sound->envelopeShape[envelopeIndex];
+	repeat = sound->envelopeRepeat[envelopeIndex];
 
 	return noteOn(directlyToDecay, sustain);
 }

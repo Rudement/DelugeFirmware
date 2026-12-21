@@ -20,6 +20,10 @@
 #include "definitions.h"
 #include "fatfs/ff.h"
 #include "memory/general_memory_allocator.h"
+#include "model/clip/instrument_clip.h"
+#include "model/note/note_row.h"
+#include "model/song/song.h"
+#include "modulation/temp_hold.h"
 #include "processing/engines/audio_engine.h"
 #include "storage/storage_manager.h"
 
@@ -186,6 +190,14 @@ uint8_t load(int32_t i, FileAmounts* amounts) {
 		Template t{};
 		if (parseAgr(buffer, got, names[i], t)) {
 			id = internUser(t);
+			if (id == kOff) {
+				// Library full. Every file scrolled past in the menu is loaded into it, so this is reached
+				// by browsing alone; make room from whatever nothing uses any more and try again (fix #19,
+				// review 3.3). The clip being edited still points at the groove it showed a moment ago, so
+				// that one stays.
+				releaseUnusedUserTemplates();
+				id = internUser(t);
+			}
 			if (amounts != nullptr) {
 				parseAgrAmounts(buffer, got, *amounts);
 			}
@@ -196,3 +208,52 @@ uint8_t load(int32_t i, FileAmounts* amounts) {
 }
 
 } // namespace deluge::modulation::midi_fx::groove::file
+
+namespace deluge::modulation::midi_fx::groove {
+
+namespace {
+
+void keepId(uint8_t id, bool keep[kMaxUser]) {
+	if (id >= kUserBase && id - kUserBase < kMaxUser) {
+		keep[id - kUserBase] = true;
+	}
+}
+
+void keepSong(Song* song, bool keep[kMaxUser]) {
+	if (song == nullptr) {
+		return;
+	}
+	ClipArray* lists[2] = {&song->sessionClips, &song->arrangementOnlyClips};
+	for (ClipArray* list : lists) {
+		for (int32_t c = 0; c < list->getNumElements(); c++) {
+			Clip* clip = list->getClipAtIndex(c);
+			if (clip == nullptr || clip->type != ClipType::INSTRUMENT) {
+				continue;
+			}
+			auto* instrumentClip = static_cast<InstrumentClip*>(clip);
+			keepId(instrumentClip->groove.templateId, keep);
+			for (int32_t r = 0; r < instrumentClip->noteRows.getNumElements(); r++) {
+				keepId(instrumentClip->noteRows.getElement(r)->groove.templateId, keep);
+			}
+		}
+	}
+}
+
+} // namespace
+
+void releaseUnusedUserTemplates() {
+	bool keep[kMaxUser] = {};
+	keepSong(currentSong, keep);
+	if (preLoadedSong != currentSong) {
+		keepSong(preLoadedSong, keep);
+	}
+	// A hold puts its grooves back when it ends, so they are still in use even if no clip shows them now.
+	for (int32_t i = 0; i < kMaxUser; i++) {
+		if (!keep[i] && temp_hold::tempHold.holdsGroove(static_cast<uint8_t>(kUserBase + i))) {
+			keep[i] = true;
+		}
+	}
+	releaseUserTemplates(keep);
+}
+
+} // namespace deluge::modulation::midi_fx::groove

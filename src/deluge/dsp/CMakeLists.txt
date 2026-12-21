@@ -75,3 +75,15 @@ set_source_files_properties(
     ${CMAKE_CURRENT_LIST_DIR}/clouds_adapter.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
+
+# Elixir Drums (dsp/elixir: the Erica Synths LXR-02 voice port, GPL-3.0-only -- see its
+# NOTICE-LXR.md). Kept out of the unity build for the same reason as clouds_adapter.cpp: adding
+# translation units reshuffles every chunk after them, and the chunks as they stand hide a macro
+# clash between plaits' fx_engine.h and reverb/fx_engine.hpp. Built on their own, these files
+# change nothing about how the rest of deluge_dsp is concatenated.
+file(GLOB elixir_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/elixir/*.cpp)
+set_source_files_properties(
+    ${elixir_SOURCES}
+    ${CMAKE_CURRENT_LIST_DIR}/elixir_adapter.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+)

@@ -34,6 +34,11 @@ public:
 	/// starves every other task, does not starve the stream.
 	static void service();
 
+	/// Whether the Deluge came up as an audio+MIDI device this power-on (the USB Audio switch as it was then). Off,
+	/// it presented the stock MIDI-only layout, and everything here stays out of the way: nothing is serviced, track
+	/// routing is ignored, compensation is bypassed and nothing returning is mixed in. Fix #21.
+	static bool active();
+
 	/* ---- Out ---- */
 
 	static constexpr uint32_t kStemChannels = 8;

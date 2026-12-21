@@ -20,6 +20,7 @@
 #include "dsp/compressor/rms_feedback.h"
 #include "extern.h"
 #include "gui/colour/colour.h"
+#include "gui/colour/hue_step.h"
 #include "gui/colour/palette.h"
 #include "gui/context_menu/audio_input_selector.h"
 #include "gui/context_menu/clip_settings/clip_settings.h"
@@ -417,7 +418,11 @@ moveAfterClipInstance:
 	else if (b == AFFECT_ENTIRE) {
 		if (on && currentUIMode == UI_MODE_NONE) {
 			// Shift + Affect-entire: track edit mode. The LED flashes for as long as it is on.
-			if (Buttons::isShiftButtonPressed()) {
+			// With the Track Edit switch Off this is stock (flips Affect Entire), unless the mode is
+			// already on - then it still takes it out (fix #30).
+			if (Buttons::isShiftButtonPressed()
+			    && (runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::TrackEdit)
+			        || deluge::model::track_link::modeIsOn())) {
 				deluge::model::track_link::toggleMode();
 				if (deluge::model::track_link::modeIsOn()) {
 					view.blinkOn = true;
@@ -432,6 +437,18 @@ moveAfterClipInstance:
 				currentSong->affectEntire = !currentSong->affectEntire;
 				view.setActiveModControllableTimelineCounter(currentSong);
 			}
+		}
+	}
+
+	// Track edit mode: LOAD browses presets for the picked track, and the one chosen replaces every clip's.
+	else if (b == LOAD && deluge::model::track_link::modeIsOn() && !Buttons::isShiftButtonPressed()
+	         && !Buttons::isButtonPressed(deluge::hid::button::SYNTH)
+	         && !Buttons::isButtonPressed(deluge::hid::button::KIT)) {
+		if (on && currentUIMode == UI_MODE_NONE) {
+			if (inCardRoutine) {
+				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+			}
+			deluge::model::track_link::openLoad();
 		}
 	}
 
@@ -1315,6 +1332,7 @@ ActionResult SessionView::timerCallback() {
 	}
 	// Track edit mode: flash the picked track's pads.
 	else if (deluge::model::track_link::modeIsOn()) {
+		deluge::model::track_link::reaimIfLost(); // fix #27: the knobs' clip was undone or deleted
 		requestRendering(this, 0xFFFFFFFF, 0);
 		view.blinkOn = !view.blinkOn;
 		uiTimerManager.setTimer(TimerName::UI_SPECIFIC, kFastFlashTime);
@@ -1521,7 +1539,8 @@ ActionResult SessionView::verticalEncoderAction(int32_t offset, bool inCardRouti
 			if (!clip)
 				return ActionResult::NOT_DEALT_WITH;
 
-			clip->colourOffset += offset;
+			deluge::gui::colour::stepHue(clip->colourOffset, clip->colourFine, offset,
+			                             Buttons::isButtonPressed(deluge::hid::button::Y_ENC));
 
 			requestRendering(this, 1 << selectedClipYDisplay, 0);
 
@@ -4681,7 +4700,7 @@ ActionResult SessionView::gridHandlePadsLaunchWithSelection(int32_t x, int32_t y
 			// is the single definition of that window. The target changes here, on release, at the
 			// same time the pulse below is pinned to the confirmed lock.
 			if (clip != nullptr && MidiFollow::isGridLockGesture(selectedClipTimePressed)) {
-				bool wasUnlocking = (midiFollow.gridSelectedClip == clip);
+				bool wasUnlocking = (midiFollow.getValidatedGridSelectedClip() == clip);
 				midiFollow.gridClipHeldForSelection(wasUnlocking ? nullptr : clip);
 				// Confirms the lock/unlock in text, since the pulse alone is easy to miss mid-performance
 				// and doesn't say which clip until you look at the grid.
@@ -4704,8 +4723,8 @@ ActionResult SessionView::gridHandlePadsLaunchWithSelection(int32_t x, int32_t y
 			// unrelated launch tap would otherwise make it look like the lock had moved when it
 			// hadn't. Pin it back onto the locked clip so the lit pad always matches what
 			// Follow is actually controlling.
-			if (midiFollow.gridSelectedClip != nullptr) {
-				gridSelectClipForPulsing(*midiFollow.gridSelectedClip);
+			if (Clip* locked = midiFollow.getValidatedGridSelectedClip()) {
+				gridSelectClipForPulsing(*locked);
 			}
 		}
 	}
@@ -5350,9 +5369,12 @@ void SessionView::gridPulseSelectedClip() {
 	// repeating timer and would otherwise keep re-showing whatever was last tapped indefinitely --
 	// pin it back onto the MIDI Follow lock instead, so the lit pad always matches what Follow is
 	// actually controlling rather than what a since-finished launch tap last touched.
-	if (!gridFirstPadActive() && currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid
-	    && midiFollow.gridSelectedClip != nullptr) {
-		clip = midiFollow.gridSelectedClip;
+	// Read through the validated getter: this runs on a timer, long after whatever locked the clip, and the
+	// clip may have been freed since by a path that never told MIDI Follow (fix #7, review 6.1).
+	if (!gridFirstPadActive() && currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
+		if (Clip* locked = midiFollow.getValidatedGridSelectedClip()) {
+			clip = locked;
+		}
 	}
 	if (clip == nullptr || clip->output == nullptr) {
 		return;

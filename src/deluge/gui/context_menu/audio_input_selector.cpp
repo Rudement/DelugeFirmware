@@ -24,6 +24,7 @@
 #include "hid/display/oled.h"
 #include "model/song/song.h"
 #include "processing/audio_output.h"
+#include "processing/engines/usb_audio_stream.h"
 
 extern AudioInputChannel defaultAudioOutputInputChannel;
 
@@ -214,6 +215,15 @@ void AudioInputSelector::selectEncoderAction(int8_t offset) {
 	if (display->haveOLED()) {
 		renderUIsForOled();
 	}
+}
+
+/// The USB row only while the Deluge is up as an audio device (USB Audio switch On this power-on). A track already
+/// set to a USB input still shows it, so the menu tells the truth, until it is scrolled away from. Fix #21.
+bool AudioInputSelector::isCurrentOptionAvailable() {
+	if (static_cast<Value>(currentOption) != Value::USB) {
+		return true;
+	}
+	return deluge::processing::engines::USBAudioStream::active() || isUsbReturnInput(audioOutput->inputChannel);
 }
 
 /// SELECT on the USB row opens the channel menu; on any other row it closes.

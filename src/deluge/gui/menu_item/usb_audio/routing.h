@@ -80,12 +80,19 @@ public:
 	}
 };
 
-/// Hidden on MIDI and CV tracks, which render no audio.
+/// Hidden on MIDI and CV tracks, which render no audio. Also SETTINGS > USB Audio (one class for both, to keep the image
+/// small). Both hidden while the Deluge is up as MIDI only (USB Audio switch Off this power-on). Fix #21.
 class RoutingSubmenu final : public Submenu {
 public:
 	using Submenu::Submenu;
 
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
+		if (!deluge::processing::engines::USBAudioStream::active()) {
+			return false;
+		}
+		if (soundEditor.inSettingsMenu()) {
+			return true;
+		}
 		const OutputType type = getCurrentOutputType();
 		return type != OutputType::MIDI_OUT && type != OutputType::CV;
 	}

@@ -65,6 +65,8 @@ public:
 		noteRowIndex = 255; // (not set value for note rows)
 		noteRow = nullptr;
 	}
+	/// Open the next session in this folder instead of the usual one (see setupForOutputType).
+	void startInFolder(const char* dir) { startInDir_ = dir; }
 	void setupLoadSynthToKit(Instrument* kit, InstrumentClip* clip, SoundDrum* drum, NoteRow* row, int32_t rowIndex) {
 		Browser::outputTypeToLoad = OutputType::SYNTH;
 		instrumentToReplace = kit;
@@ -85,6 +87,7 @@ protected:
 	void currentFileChanged(int32_t movementDirection) override;
 
 private:
+	const char* startInDir_ = nullptr;
 	bool showingAuditionPads();
 	Error setupForOutputType();
 	void changeOutputType(OutputType newOutputType);

@@ -48,6 +48,10 @@ void KeyboardLayoutIsomorphic::evaluatePads(PressedPad presses[kMaxNumKeyboardPa
 // the notes (the firmware's own nameChordFromNotes) and show it — OLED popup or 7-seg scroll, like the
 // harmonic layout. Cheap: a template match on a few notes, only on change, display region only.
 void KeyboardLayoutIsomorphic::nameHeldChordOnDisplay() {
+	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ChordNames)) {
+		lastChordPcMask_ = 0; // Chord names Off (fix #25): no chord popup, as stock
+		return;
+	}
 	uint8_t notes[16];
 	uint8_t n = 0;
 	uint16_t pcMask = 0;

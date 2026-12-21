@@ -2,8 +2,10 @@
 #include "gui/menu_item/audio_clip/audio_source_selector.h"
 #include "gui/menu_item/audio_clip/sample_marker_editor.h"
 #include "gui/menu_item/edit_name.h"
+#include "gui/menu_item/envelope/envelope_menu.h"
 #include "gui/menu_item/filter/param.h"
 #include "gui/menu_item/firmware/version.h"
+#include "gui/menu_item/horizontal_menu_group.h"
 #include "gui/menu_item/note/fill.h"
 #include "gui/menu_item/note/iterance_divisor.h"
 #include "gui/menu_item/note/iterance_preset.h"
@@ -28,7 +30,6 @@
 #include "gui/menu_item/sequence/direction.h"
 #include "gui/menu_item/source/patched_param/modulator_level.h"
 #include "gui/menu_item/stem_export/start.h"
-#include "gui/menu_item/horizontal_menu_group.h"
 #include "gui/menu_item/submenu.h"
 #include "gui/menu_item/submenu/mod_fx.h"
 
@@ -73,6 +74,16 @@ extern gui::menu_item::Submenu settingsRootMenu;
 extern gui::menu_item::submenu::ModFxHorizontalMenu globalModFXMenu;
 extern gui::menu_item::submenu::ModFxHorizontalMenu modFXMenu;
 extern gui::menu_item::HorizontalMenuGroup midiFxMenuGroup;
+extern gui::menu_item::HorizontalMenuGroup lfoMenuGroup;
+extern gui::menu_item::HorizontalMenu lfo1Menu;
+extern gui::menu_item::HorizontalMenu lfo2Menu;
+extern gui::menu_item::HorizontalMenu lfo3Menu;
+extern gui::menu_item::HorizontalMenu lfo4Menu;
+extern gui::menu_item::HorizontalMenuGroup envMenuGroup;
+extern gui::menu_item::envelope::EnvelopeMenu env1Menu;
+extern gui::menu_item::envelope::EnvelopeMenu env2Menu;
+extern gui::menu_item::envelope::EnvelopeMenu env3Menu;
+extern gui::menu_item::envelope::EnvelopeMenu env4Menu;
 
 extern gui::menu_item::randomizer::RandomizerLock randomizerLockMenu;
 extern gui::menu_item::randomizer::midi_cv::SpreadVelocity spreadVelocityMenuMIDIOrCV;

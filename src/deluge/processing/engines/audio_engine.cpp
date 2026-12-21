@@ -46,13 +46,14 @@
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/sample/sample_recorder.h"
 #include "model/song/song.h"
+#include "model/clip/clip.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "model/voice/voice.h"
 #include "model/voice/voice_sample.h"
 #include "modulation/envelope.h"
 #include "modulation/patch/patch_cable_set.h"
 #include "processing/audio_output.h"
 #include "processing/engines/cpu_stats.h"
-#include "processing/engines/cv_audio_stream.h"
 #include "processing/engines/cv_engine.h"
 #include "processing/engines/usb_audio_stream.h"
 #include "processing/live/live_input_buffer.h"
@@ -260,6 +261,204 @@ void killAllVoices(bool deletingSong) {
 				static_cast<AudioOutput*>(output)->cutAllSound();
 			}
 		}
+	}
+}
+
+// ---- Song change tails ------------------------------------------------------------------------------------
+// See audio_engine.h. One tail at a time; a second song change while one is still ringing falls back to stock.
+namespace {
+Song* tailSong = nullptr;       // the old song, still alive
+bool tailRendering = false;     // still being mixed in
+bool tailHandedOver = false;    // the load code has finished with its pointer, so the tail may delete it
+bool tailVoicesKilled = false;  // the tail has gone quiet and its leftover voices have been freed
+uint32_t tailStartTime = 0;     // audioSampleTimer at the swap
+uint32_t tailLength = 0;        // in samples
+constexpr uint32_t kTailMaxFade = 22050; // fade out over the last half second (or quarter of the tail if shorter)
+alignas(CACHE_LINE_SIZE) std::array<StereoSample, SSI_TX_BUFFER_NUM_SAMPLES> tailMemory;
+} // namespace
+
+uint32_t songTailLengthWanted() {
+	switch (static_cast<RuntimeFeatureStateSongTails>(
+	    runtimeFeatureSettings.get(RuntimeFeatureSettingType::SongTails))) {
+	case RuntimeFeatureStateSongTails::Sec2:
+		return 2 * 44100;
+	case RuntimeFeatureStateSongTails::Sec4:
+		return 4 * 44100;
+	case RuntimeFeatureStateSongTails::Sec8:
+		return 8 * 44100;
+	default:
+		return 0;
+	}
+}
+
+bool isSongTailActive() {
+	return tailSong != nullptr;
+}
+
+bool beginSongTail(Song* oldSong) {
+	uint32_t length = songTailLengthWanted();
+	if (length == 0 || oldSong == nullptr || tailSong != nullptr) {
+		return false;
+	}
+
+	// Release, don't kill: every clip the old song is playing gets the same "no further ticks" a transport stop
+	// gives it, so held notes get their note-off and voices go into their release.
+	for (Output* output = oldSong->firstOutput; output != nullptr; output = output->next) {
+		if (output->type == OutputType::AUDIO) {
+			// Audio clips have no release; cut them as stock does. Their effects still ring out below.
+			static_cast<AudioOutput*>(output)->cutAllSound();
+			continue;
+		}
+		Clip* clip = output->getActiveClip();
+		if (clip != nullptr) {
+			clip->expectNoFurtherTicks(oldSong, true);
+		}
+	}
+
+	tailSong = oldSong;
+	tailRendering = true;
+	tailHandedOver = false;
+	tailVoicesKilled = false;
+	tailStartTime = audioSampleTimer;
+	tailLength = length;
+	logAction("song tail begun");
+	return true;
+}
+
+bool songTailTakesOwnership(Song* song) {
+	if (song == nullptr || song != tailSong) {
+		return false;
+	}
+	tailHandedOver = true;
+	return true;
+}
+
+void mixSongTail(std::span<StereoSample> outputBuffer, int32_t* reverbBuffer) {
+	if (tailSong == nullptr || !tailRendering) {
+		return;
+	}
+	uint32_t elapsed = audioSampleTimer - tailStartTime;
+	if (elapsed >= tailLength) {
+		tailRendering = false;
+		return;
+	}
+
+	size_t numSamples = std::min(outputBuffer.size(), tailMemory.size());
+	std::span<StereoSample> tailBuffer{tailMemory.data(), numSamples};
+	memset(tailBuffer.data(), 0, tailBuffer.size_bytes());
+	tailSong->renderTail(tailBuffer, reverbBuffer);
+
+	// Fade over the end so a delay still going doesn't stop with a click. One gain per window is plenty.
+	uint32_t remaining = tailLength - elapsed;
+	uint32_t fade = std::min(kTailMaxFade, tailLength / 4);
+	if (remaining >= fade) {
+		for (size_t i = 0; i < numSamples; i++) {
+			outputBuffer[i].l += tailBuffer[i].l;
+			outputBuffer[i].r += tailBuffer[i].r;
+		}
+	}
+	else {
+		int32_t gain = (int32_t)(((uint64_t)remaining << 16) / fade); // 0..65536
+		for (size_t i = 0; i < numSamples; i++) {
+			outputBuffer[i].l += (int32_t)(((int64_t)tailBuffer[i].l * gain) >> 16);
+			outputBuffer[i].r += (int32_t)(((int64_t)tailBuffer[i].r * gain) >> 16);
+		}
+	}
+}
+
+// A song load is actually running (not just the browser being open). Deleting a Song runs SD cluster loading and
+// the allocator hard, so the tail waits for the load to finish rather than doing that underneath it.
+static bool songLoadRunning() {
+	return currentUIMode >= UI_MODE_LOADING_SONG_ESSENTIAL_SAMPLES
+	       && currentUIMode <= UI_MODE_LOADING_SONG_NEW_SONG_PLAYING;
+}
+
+// Free every voice the tail song's Sounds still hold. Once the tail stops rendering, anything still sounding in the
+// old song (a long release, a held MIDI-keyboard note that never got its note-off, a latched arp's last notes) is
+// left behind in its Sounds. Two reasons they must go:
+// - A Voice must never outlive its Sound. ~Song() destroys the Sounds, each Sound's destructor destroys its voice
+//   list last, and ~Voice() calls back into Sound::voiceUnassigned() -> reassessRenderSkippingStatus() ->
+//   getArpSettings(), which is pure virtual by then: freeze, about 2 s after a song change (review 13.1).
+// - The audio routine's voice culling walks every Sound's voices (AudioEngine::sounds), the old song's included, and
+//   ~Song() runs the audio routine while it works. A cull landing on a half-destroyed Sound's voice is the same crash.
+// Stock never meets either: it kills every voice before any song is deleted.
+// Only Sounds have voices that matter here. MIDI and gate drums are left alone: their notes were ended at the swap,
+// and a note-off now could cut a live note of the new song on the same channel.
+static void killTailVoices(Song* song) {
+	auto killOutputs = [](Output* output) {
+		for (; output != nullptr; output = output->next) {
+			switch (output->type) {
+			case OutputType::SYNTH:
+				static_cast<SoundInstrument*>(output)->cutAllSound(); // = Sound::killAllVoices()
+				break;
+			case OutputType::KIT:
+				for (Drum* drum = static_cast<Kit*>(output)->firstDrum; drum != nullptr; drum = drum->next) {
+					if (drum->type == DrumType::SOUND) {
+						static_cast<SoundDrum*>(drum)->killAllVoices();
+					}
+				}
+				break;
+			case OutputType::AUDIO:
+				static_cast<AudioOutput*>(output)->cutAllSound();
+				break;
+			default:
+				break;
+			}
+		}
+	};
+	killOutputs(song->firstOutput);
+	killOutputs(song->firstHibernatingInstrument);
+}
+
+static void deleteTailSong(bool reloadSamplesAfter) {
+	Song* toDelete = tailSong;
+	// Null it first: ~Song() runs the audio routine while it works, and that must not touch the dying song.
+	tailSong = nullptr;
+	tailRendering = false;
+	tailHandedOver = false;
+	logAction("deleting song tail");
+	// No voice may be left in the old song when its Sounds are destroyed (see killTailVoices). Always done here, even
+	// if songTailRoutine() already did it: nothing can have started a voice since, but it costs nothing to be sure.
+	killTailVoices(toDelete);
+	tailVoicesKilled = false;
+	void* toDealloc = dynamic_cast<void*>(toDelete);
+	toDelete->~Song();
+	delugeDealloc(toDealloc);
+	// RAM the old song held is free now; let the new song have any samples it couldn't get before.
+	if (reloadSamplesAfter && currentSong != nullptr && !songLoadRunning()) {
+		currentSong->loadAllSamples();
+	}
+}
+
+void songTailRoutine() {
+	if (tailSong == nullptr) {
+		return;
+	}
+	if (tailRendering && (uint32_t)(audioSampleTimer - tailStartTime) >= tailLength) {
+		tailRendering = false;
+	}
+	// The tail has gone quiet: free its leftover voices now rather than when the song is deleted, which can be much
+	// later (it waits for the load code to hand it over and for any running load to finish). Until then they'd sit in
+	// the voice pool and be picked by the voice culling instead of the new song's voices.
+	if (!tailRendering && !tailVoicesKilled) {
+		killTailVoices(tailSong);
+		tailVoicesKilled = true;
+	}
+	if (!tailRendering && tailHandedOver && !songLoadRunning()) {
+		deleteTailSong(true);
+	}
+}
+
+void endSongTailNow() {
+	if (tailSong == nullptr) {
+		return;
+	}
+	tailRendering = false;
+	killTailVoices(tailSong);
+	tailVoicesKilled = true;
+	if (tailHandedOver) {
+		// Only called just before the current song is deleted too, so there's no song worth loading samples for.
+		deleteTailSong(false);
 	}
 }
 
@@ -814,11 +1013,6 @@ bool calledFromScheduler = false;
 	numSamplesLastTime = numSamples;
 
 	renderAudio(numSamples);
-
-	// Once per rendered window, with the window's real length. Must stay paired with
-	// renderAudio: the capture that feeds it happens in there, and pumping without a fresh
-	// capture emits silence while still advancing the stream.
-	cvStreamPump(numSamples);
 
 	scheduleMidiGateOutISR(numSamples);
 
@@ -1467,6 +1661,12 @@ bool doSomeOutputting() {
 					}
 					recorder->feedAudio({chunk, got});
 					at += got;
+					// Fix #10 (review 8.2): feedAudio() can finish the recording (loop end reached) or abort it
+					// (out of RAM) partway through these chunks. Once it has, the next chunk would be written after
+					// finishCapturing() - or into a torn-down recorder - so stop here, as the outer loop would have.
+					if (recorder->status >= RecorderStatus::FINISHED_CAPTURING_BUT_STILL_WRITING) {
+						break;
+					}
 				}
 			}
 

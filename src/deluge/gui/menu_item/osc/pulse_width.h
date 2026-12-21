@@ -16,6 +16,7 @@
  */
 #pragma once
 #include "definitions_cxx.hpp"
+#include "gui/menu_item/elixir/elixir.h"
 #include "gui/menu_item/formatted_title.h"
 #include "gui/menu_item/source/patched_param.h"
 #include "gui/ui/sound_editor.h"
@@ -36,7 +37,25 @@ public:
 		return soundEditor.currentSound != nullptr && soundEditor.currentSound->sources[0].oscType == OscType::PLAITS;
 	}
 
+	/// On an Elixir sound OSC 1's pulse width is Elixir's Decay. (OSC 2's stays a pulse width.)
+	[[nodiscard]] bool isElixirControl() const {
+		return soundEditor.currentSound != nullptr && soundEditor.currentSourceIndex == 0
+		       && soundEditor.currentSound->sources[0].oscType == OscType::ELIXIR;
+	}
+
+	/// On a CZ resonant oscillator the pulse width sets the resonance instead.
+	[[nodiscard]] bool isCzResonance() const {
+		return soundEditor.currentSound != nullptr
+		       && soundEditor.currentSound->sources[source_id_].oscType == OscType::CZ_RESONANT;
+	}
+
 	[[nodiscard]] std::string_view getName() const override {
+		if (isCzResonance()) {
+			return l10n::getView(l10n::String::STRING_FOR_CZ_RESONANCE);
+		}
+		if (isElixirControl()) {
+			return l10n::getView(l10n::String::STRING_FOR_ELIXIR_DECAY);
+		}
 		if (isPlaitsControl()) {
 			return l10n::getView(soundEditor.currentSourceIndex == 0 ? l10n::String::STRING_FOR_PLAITS_HARMONICS
 			                                                         : l10n::String::STRING_FOR_PLAITS_MORPH);
@@ -45,7 +64,7 @@ public:
 	}
 
 	[[nodiscard]] std::string_view getTitle() const override {
-		if (isPlaitsControl()) {
+		if (isPlaitsControl() || isElixirControl() || isCzResonance()) {
 			return getName();
 		}
 		return FormattedTitle::title();

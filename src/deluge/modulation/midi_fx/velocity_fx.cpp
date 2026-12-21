@@ -22,7 +22,7 @@
 namespace deluge::modulation::midi_fx {
 
 bool VelocityFx::onNoteEvent(const MidiFxContext& context, ArpReturnInstruction& instruction) {
-	if (context.settings == nullptr || !context.settings->enabled) {
+	if (context.settings == nullptr || !context.settings->isOn()) {
 		return true;
 	}
 	const int32_t offset = context.settings->velocityOffset;

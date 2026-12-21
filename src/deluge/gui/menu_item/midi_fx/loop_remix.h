@@ -95,13 +95,13 @@ inline void loopRemixWrite(Fn&& fn) {
 	}
 	if (clip->affectEntire) {
 		for (int32_t i = 0; i < clip->noteRows.getNumElements(); i++) {
-			playFxTempHoldNoteRow(clip->noteRows.getElement(i));
+			playFxTempHoldNoteRow(clip, clip->noteRows.getElement(i));
 			fn(clip->noteRows.getElement(i)->loopRemix);
 		}
 		return;
 	}
 	if (NoteRow* row = playFxSelectedRow(); row != nullptr) {
-		playFxTempHoldNoteRow(row);
+		playFxTempHoldNoteRow(clip, row);
 		fn(row->loopRemix);
 	}
 }

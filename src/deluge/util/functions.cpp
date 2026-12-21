@@ -719,6 +719,27 @@ char const* oscTypeToString(OscType oscType) {
 	case OscType::PLAITS:
 		return "plaits";
 
+	case OscType::ELIXIR:
+		return "elixir";
+
+	case OscType::HALF_SINE:
+		return "halfSine";
+
+	case OscType::PARABOLA:
+		return "parabola";
+
+	case OscType::TRAPEZOID:
+		return "trapezoid";
+
+	case OscType::SHARK_FIN:
+		return "sharkFin";
+
+	case OscType::CZ_SAW_PULSE:
+		return "czSawPulse";
+
+	case OscType::CZ_RESONANT:
+		return "czResonant";
+
 	default:
 		__builtin_unreachable();
 	}
@@ -762,6 +783,27 @@ OscType stringToOscType(char const* string) {
 	else if (!strcmp(string, "plaits")) {
 		return OscType::PLAITS;
 	}
+	else if (!strcmp(string, "elixir")) {
+		return OscType::ELIXIR;
+	}
+	else if (!strcmp(string, "halfSine")) {
+		return OscType::HALF_SINE;
+	}
+	else if (!strcmp(string, "parabola")) {
+		return OscType::PARABOLA;
+	}
+	else if (!strcmp(string, "trapezoid")) {
+		return OscType::TRAPEZOID;
+	}
+	else if (!strcmp(string, "sharkFin")) {
+		return OscType::SHARK_FIN;
+	}
+	else if (!strcmp(string, "czSawPulse")) {
+		return OscType::CZ_SAW_PULSE;
+	}
+	else if (!strcmp(string, "czResonant")) {
+		return OscType::CZ_RESONANT;
+	}
 	else {
 		return OscType::TRIANGLE;
 	}
@@ -785,6 +827,12 @@ char const* lfoTypeToString(LFOType oscType) {
 		return "rwalk";
 	case LFOType::WARBLER:
 		return "warbler";
+	case LFOType::SAW_DOWN:
+		return "sawdown";
+	case LFOType::EXP_UP:
+		return "expup";
+	case LFOType::EXP_DOWN:
+		return "expdown";
 	default:
 		return "triangle";
 	}
@@ -808,6 +856,15 @@ LFOType stringToLFOType(char const* string) {
 	}
 	else if (!strcmp(string, "rwalk")) {
 		return LFOType::RANDOM_WALK;
+	}
+	else if (!strcmp(string, "sawdown")) {
+		return LFOType::SAW_DOWN;
+	}
+	else if (!strcmp(string, "expup")) {
+		return LFOType::EXP_UP;
+	}
+	else if (!strcmp(string, "expdown")) {
+		return LFOType::EXP_DOWN;
 	}
 	else {
 		return LFOType::TRIANGLE;

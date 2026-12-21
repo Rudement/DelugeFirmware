@@ -17,6 +17,7 @@
 #include "gui/ui/keyboard/keyboard_screen.h"
 #include "definitions_cxx.hpp"
 #include "extern.h"
+#include "gui/colour/hue_step.h"
 #include "gui/menu_item/multi_range.h"
 #include "gui/ui/audio_recorder.h"
 #include "gui/ui/sound_editor.h"
@@ -875,7 +876,9 @@ ActionResult KeyboardScreen::verticalEncoderAction(int32_t offset, bool inCardRo
 	}
 
 	if (Buttons::isShiftButtonPressed() && currentUIMode == UI_MODE_NONE) {
-		getCurrentInstrumentClip()->colourOffset += offset;
+		// Shift + turn: stock steps. Shift + push-and-turn: the in-between colours.
+		deluge::gui::colour::stepHue(getCurrentInstrumentClip()->colourOffset, getCurrentInstrumentClip()->colourFine,
+		                             offset, Buttons::isButtonPressed(deluge::hid::button::Y_ENC));
 		layout_list[getCurrentInstrumentClip()->keyboardState.currentLayout]->precalculate();
 	}
 	else {
@@ -927,6 +930,9 @@ void KeyboardScreen::selectLayout(int8_t offset) {
 		    || (runtimeFeatureSettings.get(RuntimeFeatureSettingType::DisplayChordKeyboard)
 		            == RuntimeFeatureStateToggle::Off
 		        && nextLayout == KeyboardLayoutType::KeyboardLayoutTypeChord)
+		    // Rudement: the Harmonic layout has its own switch (fix #25); Off = stock's layout list.
+		    || (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::HarmonicLayout)
+		        && nextLayout == KeyboardLayoutType::KeyboardLayoutTypeHarmonic)
 
 		) {
 			// Don't check the next conditions, this one is already lost
@@ -1166,6 +1172,12 @@ void KeyboardScreen::drawNoteCode(int32_t noteCode) {
 // and show the name (Roman + absolute, spelled to the key). Returns false (caller shows the single
 // note) if fewer than 2 notes or no chord matched.
 bool KeyboardScreen::drawHeldChordName() {
+	// Chord names switch Off (fix #25): stock's single note name. Never on a kit: its "notes" are row numbers,
+	// and stock shows nothing there (drawNoteCode), so a held pair of drum pads must not be named as a chord.
+	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ChordNames) || !getCurrentUI()->toClipMinder()
+	    || getCurrentOutputType() == OutputType::KIT) {
+		return false;
+	}
 	if (currentNotesState.count < 2) {
 		return false;
 	}
@@ -1192,7 +1204,14 @@ bool KeyboardScreen::drawHeldChordName() {
 	else {
 		sprintf(full, "%s", absName);
 	}
-	display->setScrollingText(full);
+	// OLED has no scrolling numeric layer (setScrollingText does nothing there): show it the way a single note
+	// name is shown (drawActualNoteCode), as a temporary popup.
+	if (display->haveOLED()) {
+		display->popupTextTemporary(full);
+	}
+	else {
+		display->setScrollingText(full);
+	}
 	return true;
 }
 

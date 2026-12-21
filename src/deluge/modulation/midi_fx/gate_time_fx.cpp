@@ -48,11 +48,15 @@ void GateTimeFx::swallowNoteOffsForHeldNotes(ArpReturnInstruction& instruction) 
 		if (noteCode == ARP_NOTE_NONE) {
 			break;
 		}
-		const bool held = std::ranges::any_of(pending_, [noteCode](const PendingOff& p) {
+		auto held = std::ranges::find_if(pending_, [noteCode](const PendingOff& p) {
 			return p.active && p.holdingPastWrittenEnd && p.noteCode == noteCode;
 		});
-		if (held) {
-			continue; // swallowed: this effect owes the note a note-off of its own
+		if (held != pending_.end()) {
+			// Swallowed: this effect owes the note a note-off of its own - one per note-off swallowed (fix #31)
+			if (held->swallowed < UINT8_MAX) {
+				held->swallowed++;
+			}
+			continue;
 		}
 		instruction.noteCodeOffPostArp[write] = noteCode;
 		instruction.outputMIDIChannelOff[write] = instruction.outputMIDIChannelOff[read];
@@ -63,6 +67,23 @@ void GateTimeFx::swallowNoteOffsForHeldNotes(ArpReturnInstruction& instruction) 
 	}
 }
 
+bool GateTimeFx::emitOwed(PendingOff& p, ArpReturnInstruction& instruction, uint32_t& emitted) {
+	// One note-off, or as many as were swallowed while the note was held (see PendingOff::swallowed).
+	do {
+		if (emitted >= ARP_MAX_INSTRUCTION_NOTES) {
+			return false;
+		}
+		instruction.noteCodeOffPostArp[emitted] = p.noteCode;
+		instruction.outputMIDIChannelOff[emitted] = p.outputMemberChannel;
+		emitted++;
+		if (p.swallowed > 0) {
+			p.swallowed--;
+		}
+	} while (p.swallowed > 0);
+	p.active = false;
+	return true;
+}
+
 bool GateTimeFx::onNoteEvent(const MidiFxContext& context, ArpReturnInstruction& instruction) {
 	// Deliberately first, and deliberately not gated on `enabled`: a note already being held past
 	// its written end still has to have the sequencer's note-off suppressed, even if the effect
@@ -71,21 +92,48 @@ bool GateTimeFx::onNoteEvent(const MidiFxContext& context, ArpReturnInstruction&
 	// against a note that has since been retriggered.
 	swallowNoteOffsForHeldNotes(instruction);
 
-	if (context.settings == nullptr || !context.settings->enabled) {
+	ArpNote* arpNote = instruction.arpNoteOn;
+	// No length means a live note - a held key has no length until it is released.
+	const uint32_t lengthTicks = instruction.sampleSyncLengthOn;
+
+	// Fix #31: the same sequenced note starting again while an earlier one of it is still pending. The earlier one
+	// is released now, ahead of the new note-on - the note-on sites send note-offs the chain added before the
+	// note-ons. It used to be cancelled and its note-off dropped: a Sound hides that (one note-off releases every
+	// voice of the pitch), MIDI gear that stacks same-key note-ons kept the extra note on after Stop. A shortened
+	// note's entry is just dropped, as before: the sequencer's own note-off is still coming for it.
+	//
+	// Before the early returns below (review 2.7): with Gate switched off or set back to 100 % while a note is held,
+	// the next same-pitch note still settles the held one, rather than having its own note-off swallowed.
+	if (arpNote != nullptr && lengthTicks != 0) {
+		uint32_t emitted = 0;
+		while (emitted < ARP_MAX_INSTRUCTION_NOTES && instruction.noteCodeOffPostArp[emitted] != ARP_NOTE_NONE) {
+			emitted++;
+		}
+		for (uint32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+			const int16_t noteCode = arpNote->noteCodeOnPostArp[n];
+			if (noteCode == ARP_NOTE_NONE) {
+				break;
+			}
+			for (PendingOff& p : pending_) {
+				if (!p.active || p.noteCode != noteCode) {
+					continue;
+				}
+				// No room left (a chord of four already releasing): drop it, as this used to for every note.
+				if (!p.holdingPastWrittenEnd || !emitOwed(p, instruction, emitted)) {
+					p.active = false;
+				}
+			}
+		}
+	}
+
+	if (context.settings == nullptr || !context.settings->isOn()) {
 		return true;
 	}
 	if (context.settings->gateTimePercent == kGateTimeOff || context.arpIsOn) {
 		return true;
 	}
-	ArpNote* arpNote = instruction.arpNoteOn;
-	if (arpNote == nullptr) {
-		return true;
-	}
-
-	// No length means a live note - a held key has no length until it is released. Pass through.
-	const uint32_t lengthTicks = instruction.sampleSyncLengthOn;
-	if (lengthTicks == 0) {
-		return true;
+	if (arpNote == nullptr || lengthTicks == 0) {
+		return true; // a live note passes through
 	}
 
 	// At least one tick. A gate that rounds to zero would emit the note-off in the same pass as
@@ -108,16 +156,7 @@ bool GateTimeFx::onNoteEvent(const MidiFxContext& context, ArpReturnInstruction&
 			break;
 		}
 
-		// The same note starting again while an extension of it is still pending. Cancel the old
-		// one rather than emit it: emitting here would not work anyway, because the note-on path
-		// through sendNote dispatches note-ons only. The new note schedules its own release, so
-		// the note still gets one.
-		for (PendingOff& p : pending_) {
-			if (p.active && p.noteCode == noteCode) {
-				p.active = false;
-			}
-		}
-
+		// Any earlier entry for this note was settled above (fix #31).
 		auto slot = std::ranges::find_if(pending_, [](const PendingOff& p) { return !p.active; });
 		if (slot == pending_.end()) {
 			// Full. Shortening: the note keeps its written length, which sounds wrong but sounds.
@@ -125,23 +164,43 @@ bool GateTimeFx::onNoteEvent(const MidiFxContext& context, ArpReturnInstruction&
 			// note-off to do its job - which is why nothing is swallowed for a note with no entry.
 			break;
 		}
+		// The channel is not known yet: the note has not been sent, and MIDIInstrument chooses
+		// its MPE member channel while sending it. Copy what is there (MIDI_CHANNEL_NONE for a
+		// fresh note) and take the real one in onNoteOnDispatched.
 		*slot = PendingOff{.ticksRemaining = gateTicks,
 		                   .noteCode = noteCode,
 		                   .outputMemberChannel = arpNote->outputMemberChannel[n],
 		                   .holdingPastWrittenEnd = holding,
+		                   .awaitingChannel = true,
+		                   .fresh = true,
 		                   .active = true};
 	}
 
 	return true;
 }
 
-int32_t GateTimeFx::tick(const MidiFxContext& /*context*/, uint32_t clipCurrentPos, ArpReturnInstruction& instruction) {
+void GateTimeFx::onNoteOnDispatched(const ArpNote& note) {
+	for (uint32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+		const int16_t noteCode = note.noteCodeOnPostArp[n];
+		if (noteCode == ARP_NOTE_NONE) {
+			break;
+		}
+		// At most one entry per note code can be waiting: onNoteEvent cancels any older entry for
+		// the same note before scheduling a new one.
+		for (PendingOff& p : pending_) {
+			if (p.active && p.awaitingChannel && p.noteCode == noteCode) {
+				p.outputMemberChannel = note.outputMemberChannel[n];
+				p.awaitingChannel = false;
+			}
+		}
+	}
+}
+
+int32_t GateTimeFx::tick(const MidiFxContext& context, uint32_t clipCurrentPos, ArpReturnInstruction& instruction) {
 	// Not gated on `enabled` or on `arpIsOn`: notes scheduled before either changed still have to
 	// be released. Switching an effect off must not strand its outstanding note-offs.
-	const uint32_t previousPos = lastClipPos_;
-	const bool hadPos = havePos_;
-	lastClipPos_ = clipCurrentPos;
-	havePos_ = true;
+	bool rewound = false;
+	const int32_t elapsed = clock_.advance(clipCurrentPos, context.reversed, rewound, context.songTick);
 
 	bool anyActive = false;
 	for (const PendingOff& p : pending_) {
@@ -163,8 +222,12 @@ int32_t GateTimeFx::tick(const MidiFxContext& /*context*/, uint32_t clipCurrentP
 	// No previous position is NOT a rewind. It means this is the first visit and no time has
 	// passed yet, so establish the baseline and leave the queue alone. Firing here would release
 	// every note scheduled since the last flush the instant the clock next ran.
-	const bool fireEverything = hadPos && clipCurrentPos < previousPos;
-	const int32_t elapsed = (hadPos && !fireEverything) ? static_cast<int32_t>(clipCurrentPos - previousPos) : 0;
+	//
+	// Entries scheduled since the last visit (`fresh`) are exempt from both: their note started on
+	// this very tick - at the loop point itself when this is a rewind - so nothing has elapsed for
+	// them. Charging them the gap since the last visit cut every gate short by that gap, and at
+	// the loop point the downbeat note's gate fired the instant it started (review 2.3).
+	const bool fireEverything = rewound;
 
 	// Start at the first free slot, not at zero. With the arp on this instruction may already
 	// carry the arp's own note-offs, and overwriting them would strand arpeggiated notes. The
@@ -180,14 +243,10 @@ int32_t GateTimeFx::tick(const MidiFxContext& /*context*/, uint32_t clipCurrentP
 			continue;
 		}
 
-		// The same note starting again in this very instruction. Releasing it now would release the
-		// new note, not the old one - the two are the same note code on the same channel, and the
-		// output has no way to tell them apart. Drop the release instead: the note that just
-		// started brings its own.
-		//
-		// onNoteEvent cancels this too, but only when the note-on arrives on an earlier pass than
-		// this tick. When both land together the time axis runs first, and this is the guard for
-		// that ordering.
+		// The same note starting again in this very instruction (a Delay echo or Retrig hit of it). Release the held
+		// one now: every tick path dispatches an instruction's note-offs before its note-ons, so this goes out ahead
+		// of the new note and cannot cut it. It used to be dropped (relying on the new note's own release), which
+		// left MIDI gear that stacks same-key note-ons with an extra note on (fix #31).
 		if (p.holdingPastWrittenEnd && instruction.arpNoteOn != nullptr) {
 			bool retriggered = false;
 			for (uint32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
@@ -197,26 +256,32 @@ int32_t GateTimeFx::tick(const MidiFxContext& /*context*/, uint32_t clipCurrentP
 				retriggered |= instruction.arpNoteOn->noteCodeOnPostArp[n] == p.noteCode;
 			}
 			if (retriggered) {
-				p.active = false;
+				if (!emitOwed(p, instruction, emitted)) {
+					soonest = 0; // out of room: come straight back on this same tick for the rest
+				}
 				continue;
 			}
 		}
 
-		p.ticksRemaining -= elapsed;
+		if (p.fresh) {
+			p.fresh = false;
+			if (p.ticksRemaining > 0) {
+				soonest = std::min(soonest, p.ticksRemaining);
+				continue;
+			}
+		}
+		else {
+			p.ticksRemaining -= elapsed;
+		}
 		if (!fireEverything && p.ticksRemaining > 0) {
 			soonest = std::min(soonest, p.ticksRemaining);
 			continue;
 		}
-		if (emitted >= ARP_MAX_INSTRUCTION_NOTES) {
+		if (!emitOwed(p, instruction, emitted)) {
 			// The instruction only carries four note-offs. Come straight back for the rest rather
 			// than dropping them - returning 0 asks to be actioned again on this same tick.
 			soonest = 0;
-			continue;
 		}
-		instruction.noteCodeOffPostArp[emitted] = p.noteCode;
-		instruction.outputMIDIChannelOff[emitted] = p.outputMemberChannel;
-		emitted++;
-		p.active = false;
 	}
 	return soonest;
 }
@@ -245,17 +310,12 @@ bool GateTimeFx::flush(const MidiFxContext& /*context*/, ArpReturnInstruction& i
 			p.active = false;
 			continue;
 		}
-		if (emitted >= ARP_MAX_INSTRUCTION_NOTES) {
+		if (!emitOwed(p, instruction, emitted)) {
 			moreToDo = true;
-			continue;
 		}
-		instruction.noteCodeOffPostArp[emitted] = p.noteCode;
-		instruction.outputMIDIChannelOff[emitted] = p.outputMemberChannel;
-		emitted++;
-		p.active = false;
 	}
 
-	havePos_ = false;
+	clock_.reset();
 	return moreToDo;
 }
 

@@ -77,7 +77,7 @@ void DelayFx::releaseEcho(const MidiFxContext& context, Echo& echo) {
 }
 
 bool DelayFx::onNoteEvent(const MidiFxContext& context, ArpReturnInstruction& instruction) {
-	if (context.settings == nullptr || !context.settings->enabled || context.settings->delayRepeats == 0) {
+	if (context.settings == nullptr || !context.settings->isOn() || context.settings->delayRepeats == 0) {
 		return true;
 	}
 	if (context.pool == nullptr) {
@@ -137,6 +137,7 @@ bool DelayFx::onNoteEvent(const MidiFxContext& context, ArpReturnInstruction& in
 	             .repeatIndex = 0,
 	             .velocity = source->velocity,
 	             .sounding = false,
+	             .fresh = true,
 	             .active = true};
 
 	// Never swallows: the note the player actually played goes out as normal, and the repeats
@@ -147,10 +148,8 @@ bool DelayFx::onNoteEvent(const MidiFxContext& context, ArpReturnInstruction& in
 int32_t DelayFx::tick(const MidiFxContext& context, uint32_t clipCurrentPos, ArpReturnInstruction& instruction) {
 	// Not gated on `enabled`: a tail already ringing when the effect is switched off still has to
 	// finish and, above all, still has to send its note-offs.
-	const uint32_t previousPos = lastClipPos_;
-	const bool hadPos = havePos_;
-	lastClipPos_ = clipCurrentPos;
-	havePos_ = true;
+	bool rewound = false;
+	const int32_t elapsedSinceLastVisit = clock_.advance(clipCurrentPos, context.reversed, rewound, context.songTick);
 
 	if (std::ranges::none_of(echoes_, [](const Echo& e) { return e.active; })) {
 		return kNoEvent;
@@ -160,14 +159,11 @@ int32_t DelayFx::tick(const MidiFxContext& context, uint32_t clipCurrentPos, Arp
 	}
 
 	// A rewind is the clip looping, and a delay tail is supposed to ring across a loop point - that
-	// is most of what a delay is for. So re-establish the baseline and charge no elapsed time,
-	// rather than firing everything the way Gate Time does. Gate Time is right to fire: its pending
-	// note-offs belong to notes the loop is about to retrigger. These do not.
-	//
-	// The cost is the handful of ticks between the last visit and the wrap, dropped from one
-	// repeat's timing, once per loop.
-	const bool rewound = hadPos && clipCurrentPos < previousPos;
-	const int32_t elapsed = (hadPos && !rewound) ? static_cast<int32_t>(clipCurrentPos - previousPos) : 0;
+	// is most of what a delay is for. So nothing fires early here, unlike Gate Time (whose pending
+	// note-offs belong to notes the loop is about to retrigger). The elapsed time comes from the
+	// song's tick count, so the ticks around the loop point count too: before the Dec 14 follow-up
+	// they were dropped, and a tail crossing the loop point came in late (TickClock).
+	(void)rewound;
 
 	// An instruction carries one note-on. If the arp or the sequencer already put a note in it,
 	// this pass emits none - the repeat waits for the next tick rather than overwriting a note
@@ -179,6 +175,8 @@ int32_t DelayFx::tick(const MidiFxContext& context, uint32_t clipCurrentPos, Arp
 		if (!echo.active) {
 			continue;
 		}
+		const int32_t elapsed = echo.fresh ? 0 : elapsedSinceLastVisit;
+		echo.fresh = false;
 
 		if (echo.sounding) {
 			echo.ticksToOff -= elapsed;
@@ -291,7 +289,7 @@ bool DelayFx::flush(const MidiFxContext& context, ArpReturnInstruction& instruct
 		}
 		releaseEcho(context, echo);
 	}
-	havePos_ = false;
+	clock_.reset();
 	return moreToDo;
 }
 

@@ -24,6 +24,14 @@ for i in range(4):
             title="STRING_FOR_LFO_SYNC",
         ),
         Menu(
+            "lfo::Phase",
+            f"lfo{i + 1}PhaseMenu",
+            ["{name}", "{title}", f"LFO{i + 1}_ID"],
+            "lfo/phase.md",
+            name="STRING_FOR_LFO_PHASE",
+            title="STRING_FOR_LFO_PHASE_TITLE",
+        ),
+        Menu(
             "patched_param::Integer",
             f"lfo{i + 1}RateMenu",
             [

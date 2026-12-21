@@ -69,6 +69,9 @@ private:
 		uint8_t repeatIndex{0};
 		uint8_t velocity{0};
 		bool sounding{false};
+		/// Armed since the last tick() visit: the time since that visit is not this echo's time
+		/// (review 2.3; same rule as GateTimeFx::PendingOff::fresh).
+		bool fresh{false};
 		bool active{false};
 	};
 
@@ -88,8 +91,7 @@ private:
 	/// Clip position at the previous tick, for working out how much time passed. Same bookkeeping
 	/// as GateTimeFx, and for the same reason: the tick axis reports where the clip is, not how
 	/// long it has been since it last said so.
-	uint32_t lastClipPos_{0};
-	bool havePos_{false};
+	TickClock clock_;
 };
 
 } // namespace deluge::modulation::midi_fx

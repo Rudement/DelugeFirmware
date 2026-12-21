@@ -18,6 +18,7 @@
 #pragma once
 
 #include "definitions_cxx.hpp"
+#include "dsp/elixir/elixir_voice.h"
 #include "model/sample/sample_controls.h"
 #include "storage/multi_range/multi_range_array.h"
 #include "util/phase_increment_fine_tuner.h"
@@ -80,6 +81,17 @@ public:
 	/// filter (dark, VCF-like) versus a plain VCA (bright). Only read when
 	/// plaitsLpg is on.
 	uint8_t plaitsLpgColour = 25;
+
+	/// Everything the Elixir menu sets when oscType == ELIXIR (dsp/elixir_adapter.h has the
+	/// overview). Decay and Tone are not in here: they are OSC 1's pulse width and wave index.
+	deluge::dsp::elixir::Patch elixirPatch;
+	/// Elixir on a kit row: the row's output goes through the kit's LXR FX slot (the LXR's audio
+	/// out set to "FX"), not straight into the kit. Only matters while that slot's type isn't Off.
+	bool elixirFxSend = false;
+	/// The row's last Elixir note-on: audio sample clock and velocity (0..1). The kit's LXR FX modulators
+	/// read them -- a retriggered LFO counts from the hit, a velocity modulator holds the last hit's value.
+	uint32_t elixirTrigClock = 0;
+	float elixirTrigVelocity = 0;
 
 	bool dxPatchChanged = false;
 	SampleRepeatMode repeatMode;

@@ -10,6 +10,7 @@
 #include "io/midi/midi_engine.h"
 #include "io/midi/sysex.h"
 #include "memory/general_memory_allocator.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h" // Chroma: resync — read the live key/scale to push on handshake
 #include "processing/engines/audio_engine.h"
 #include "util/pack.h"
@@ -28,6 +29,14 @@ static MIDICable* lastHidCable = nullptr;
 static UIType lastSentView = UIType::NONE;
 // Chroma: whether we've pushed the "fx" context for the current gold-knob session (re-armed on any real view change).
 static bool fxContextSent = false;
+
+// Chroma's unasked-for messages (0x43 chord state, 0x45 active view, 0x4C learn context) go out only while one of
+// its switches is On (fix #25). With both Off a host that sends any HID request (a stock screen mirror, say) gets
+// only what it asked for, as stock. Requests (screen, 7-seg text, pad grid) are answered either way.
+static bool chromaSendsOn() {
+	return runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::HarmonicLayout)
+	       || runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ChordNames);
+}
 
 void HIDSysex::sysexReceived(MIDICable& cable, uint8_t* data, int32_t len) {
 	lastHidCable = &cable;
@@ -211,7 +220,7 @@ void HIDSysex::send7SegText(MIDICable& cable) {
 // Chroma: F0 00 21 7B 01 4C <region> <x> <y> <n> <contextId ASCII...> F7  (see chroma-schema SCHEMA.md 2.1).
 // contextId is 7-bit ASCII so it rides SysEx unescaped. No-op until a host has handshaked over HID SysEx.
 void HIDSysex::sendLearnContext(uint8_t region, uint8_t x, uint8_t y, const char* contextId) {
-	if (lastHidCable == nullptr || contextId == nullptr) {
+	if (lastHidCable == nullptr || contextId == nullptr || !chromaSendsOn()) {
 		return;
 	}
 	uint8_t msg[11 + 127];
@@ -238,7 +247,7 @@ void HIDSysex::sendLearnContext(uint8_t region, uint8_t x, uint8_t y, const char
 // host renders the real chord regardless of what the 7-seg shows. No-op until a host handshakes.
 void HIDSysex::sendChordState(uint8_t keyRoot, const int16_t* notes, uint8_t numNotes, const char* contextId,
                               int8_t spread, int8_t inversion, uint8_t scale) {
-	if (lastHidCable == nullptr) {
+	if (lastHidCable == nullptr || !chromaSendsOn()) {
 		return;
 	}
 	uint8_t msg[200];
@@ -280,7 +289,7 @@ void HIDSysex::sendChordState(uint8_t keyRoot, const int16_t* notes, uint8_t num
 // A tiny outbound push naming the on-screen view, so the Companion's Learn tab auto-follows what the user is doing.
 // viewId is a short 7-bit ASCII slug ("clip","song","arranger","kit","fx-menu",...). No-op until a host handshakes.
 void HIDSysex::sendActiveView(const char* viewId) {
-	if (lastHidCable == nullptr || viewId == nullptr) {
+	if (lastHidCable == nullptr || viewId == nullptr || !chromaSendsOn()) {
 		return;
 	}
 	uint8_t msg[8 + 32];

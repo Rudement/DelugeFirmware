@@ -98,6 +98,11 @@ public:
 		if (source.oscType == OscType::PLAITS) {
 			return false;
 		}
+		// Elixir starts every note at the LXR's own phase (and Transient > Offset moves it), so this
+		// would do nothing there either.
+		if (source.oscType == OscType::ELIXIR) {
+			return false;
+		}
 
 		if (source.oscType == OscType::WAVETABLE) {
 			return source.hasAtLeastOneAudioFileLoaded();

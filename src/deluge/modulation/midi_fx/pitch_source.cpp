@@ -37,8 +37,9 @@ int32_t wanderedNoteFor(InstrumentClip* clip, NoteRow* noteRow, int32_t noteRowI
 	// The clip's own Amount is the only switch, exactly as Spread's three are. Deliberately NOT
 	// gated on MidiFxSettings::enabled: these settings live on the Clip precisely because that
 	// struct is a decoy on a Kit, and reaching back into it for an on/off would reintroduce the
-	// problem the move was made to avoid.
-	if (clip->stochasticAmount == stochastic::kOff) {
+	// problem the move was made to avoid. The Community Features switch is not that struct, so it
+	// still applies, as it does to every effect in the MIDI FX menu.
+	if (clip->stochasticAmount == stochastic::kOff || !masterSwitchOn()) {
 		return written;
 	}
 

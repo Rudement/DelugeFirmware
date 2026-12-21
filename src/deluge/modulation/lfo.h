@@ -30,7 +30,19 @@ public:
 	LFOType waveType;
 	SyncType syncType;
 	SyncLevel syncLevel;
+	/// Rudement (from the LXR-02): start phase in degrees, 0..359. Added to where the LFO
+	/// restarts (note-on for LFO 2/4, clock resync for LFO 1/3). 0 = stock behaviour.
+	uint16_t phaseDegrees{0};
+	[[nodiscard]] uint32_t phaseOffset() const { return static_cast<uint32_t>(phaseDegrees) * 11930464u; }
 };
+
+/// x^3 curve over one cycle (LXR-02 "exp" LFO), bipolar: -max at x = 0, +max at x = 1.
+[[gnu::always_inline]] inline int32_t lfoExpCurve(uint32_t phase) {
+	int32_t x = static_cast<int32_t>(phase >> 1);     // Q31, 0..1
+	int32_t x2 = multiply_32x32_rshift32(x, x) << 1;  // Q31
+	int32_t x3 = multiply_32x32_rshift32(x2, x) << 1; // Q31
+	return static_cast<int32_t>((static_cast<uint32_t>(x3) << 1) - 0x80000000u);
+}
 
 class LFO {
 public:
@@ -49,6 +61,18 @@ public:
 		switch (waveType) {
 		case LFOType::SAW:
 			value = static_cast<int32_t>(phase);
+			break;
+
+		case LFOType::SAW_DOWN:
+			value = ~static_cast<int32_t>(phase); // mirror of SAW, no overflow at the extremes
+			break;
+
+		case LFOType::EXP_UP:
+			value = lfoExpCurve(phase);
+			break;
+
+		case LFOType::EXP_DOWN:
+			value = lfoExpCurve(~phase);
 			break;
 
 		case LFOType::SQUARE:
@@ -102,6 +126,7 @@ public:
 			phaseIncrement *= 2;
 			warble(numSamples, phaseIncrement);
 			value = holdValue;
+			break;
 		}
 		}
 

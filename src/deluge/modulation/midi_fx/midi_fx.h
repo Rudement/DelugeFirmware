@@ -17,11 +17,15 @@
 
 #pragma once
 
+#include <algorithm>
+#include <climits>
+
 #include "modulation/midi_fx/midi_fx_settings.h"
 #include "modulation/midi_fx/note_pool.h"
 #include <cstdint>
 
 class ArpReturnInstruction;
+struct ArpNote;
 
 /// MIDI FX: note processing that runs whether or not the arpeggiator is switched on.
 ///
@@ -66,6 +70,65 @@ struct MidiFxContext {
 	/// the whole point of the seam — but a few must. Gate Time is one: the arp has its own Gate
 	/// control and two gates fighting over the same note is not a feature.
 	bool arpIsOn{false};
+
+	/// The clip is playing backwards, so on the synced axis the position counts down and a jump
+	/// UP is the loop point. Without it every reverse tick looked like a rewind (review 2.3).
+	/// Only the tick() call sites set it.
+	bool reversed{false};
+
+	/// The song's swung tick count at this tick() visit (PlaybackHandler::lastSwungTickActioned), so
+	/// Gate Time and Delay measure real elapsed time across loop points. -1 = not supplied. Only the
+	/// tick() call sites set it.
+	int64_t songTick{-1};
+};
+
+/// How much time passed since the previous tick() visit, for the effects that time things off the
+/// synced axis (Gate Time, Delay), and whether the clip went round its loop point in between.
+///
+/// Time comes from the song's swung tick count when the caller supplies it (`songTick`): it only
+/// counts forward, so a loop point, a reversed clip or a ping-pong turn can't distort it. Before the
+/// Dec 14 follow-up to review 2.3 the time was the change in clip position, and at a loop point the
+/// ticks since the last visit were simply dropped - a Delay tail crossing the loop point came in
+/// late (8 repeats of an 8th in a 1-bar clip: the last one landed a 16th late, heard as a triplet).
+///
+/// The loop point itself is still read from the clip position (Gate Time fires its pending
+/// note-offs there): a reversed clip counts down, so a jump UP is its loop point; a direction change
+/// since the last visit (ping-pong turn) is not one. Without a song tick (tests) the position
+/// difference is used, as before, and a loop point charges nothing.
+struct TickClock {
+	uint32_t lastPos{0};
+	int64_t lastSongTick{-1};
+	bool havePos{false};
+	bool lastReversed{false};
+
+	/// Ticks since the last visit. Sets `rewound` when the clip went round its loop point.
+	int32_t advance(uint32_t pos, bool reversed, bool& rewound, int64_t songTick = -1) {
+		const bool had = havePos;
+		const bool sameDirection = reversed == lastReversed;
+		const uint32_t previous = lastPos;
+		const int64_t previousSongTick = lastSongTick;
+		lastPos = pos;
+		lastSongTick = songTick;
+		havePos = true;
+		lastReversed = reversed;
+		rewound = had && sameDirection && (reversed ? pos > previous : pos < previous);
+		if (!had) {
+			return 0;
+		}
+		if (songTick >= 0 && previousSongTick >= 0) {
+			// The song tick restarts at 0 on a song swap or a fresh start: count nothing then.
+			const int64_t passed = songTick - previousSongTick;
+			return (passed > 0) ? static_cast<int32_t>(std::min<int64_t>(passed, INT32_MAX)) : 0;
+		}
+		if (!sameDirection || rewound) {
+			return 0;
+		}
+		return reversed ? static_cast<int32_t>(previous - pos) : static_cast<int32_t>(pos - previous);
+	}
+	void reset() {
+		havePos = false;
+		lastSongTick = -1;
+	}
 };
 
 class MidiFx {
@@ -96,6 +159,22 @@ public:
 	/// rows, and a ringing echo is in neither. Emit the note-offs it owns, and return true if the
 	/// instruction's four slots were not enough — the caller comes back with a fresh one.
 	virtual bool flush(const MidiFxContext& /*context*/, ArpReturnInstruction& /*instruction*/) { return false; }
+
+	/// A note-on has just been sent, and the instrument has written the output channel it chose
+	/// into `note.outputMemberChannel`.
+	///
+	/// onNoteEvent runs before the note is sent, so a copy taken there holds MIDI_CHANNEL_NONE
+	/// (255): MIDIInstrument picks the MPE member channel inside noteOnPostArp, after the chain.
+	/// An effect that sends this note's note-off later from its own copy reads the real channel
+	/// here. Sending 255 made MIDIInstrument::noteOffPostArp write mpeOutputMemberChannels[255],
+	/// past a 16-entry array. Only MIDI and CV instruments call this; Sounds and kit rows never
+	/// read the channel.
+	virtual void onNoteOnDispatched(const ArpNote& /*note*/) {}
+
+	/// True while this effect needs the free-running render() axis to keep being called. A Sound
+	/// stops rendering once its voices end, and a kit MIDI/gate row only renders with its arp on,
+	/// so an effect that runs on render() must say so or it stalls mid-way (review 2.4).
+	[[nodiscard]] virtual bool wantsRender() const { return false; }
 };
 
 } // namespace deluge::modulation::midi_fx

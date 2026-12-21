@@ -64,6 +64,15 @@ void usbAudioStreamStartOfFrame(void);
 
 /* Non-zero while the DMA controller, not the driver, is reading the return pipe. */
 extern volatile uint8_t usbReturnPipeUnderDma;
+
+/* Non-zero when the configuration descriptor carries the audio interfaces this power-on (the USB Audio switch, read
+ * from flash before USB starts). Zero: the stock MIDI-only layout. Set once at boot, before USB opens. Fix #21. */
+extern uint8_t usbAudioInDescriptor;
+
+/* Picks the USB layout for this power-on and sets usbAudioInDescriptor. Non-zero: audio+MIDI, as built. Zero: the
+ * configuration descriptor is rewritten in place into the stock MIDI-only layout (one interface, USB MIDI as interface
+ * 0). Call once, before USB opens. */
+void usbDescriptorChooseLayout(uint8_t audio);
 #ifdef __cplusplus
 }
 #endif

@@ -17,7 +17,10 @@
 
 #include "model/song/track_link.h"
 #include "definitions_cxx.hpp"
+#include "gui/ui/load/load_instrument_preset_ui.h"
 #include "gui/ui/sound_editor.h"
+#include "model/action/action_logger.h"
+#include "model/instrument/instrument.h"
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
 #include "gui/views/session_view.h"
@@ -50,9 +53,16 @@ Output* sOutput = nullptr;
 bool sDrumRow = false;
 bool sPropagating = false;
 bool sSavedAffectEntire = false;
+// The song the mode was switched on in. Only ever compared with currentSong, never dereferenced: a song swap
+// normally calls forgetSong() first, and this is the second line of defence if some path ever doesn't.
+Song const* sModeSong = nullptr;
 // The clip the gold knobs were last aimed at, so the menu opens on the same one. Only ever compared against clips
 // found on the track, never dereferenced on its own, because it may have been deleted since.
 Clip* sKnobClip = nullptr;
+// Fix #27: set by forgetClip() / forgetOutput() when the clip the knobs were on has gone. Song view re-aims them.
+bool sKnobsLost = false;
+// Fix #27: the Track Edit menu's clip left the song while the menu was open. Its pointer is then never trusted again.
+bool sMenuClipGone = false;
 
 // Track Edit menu (SELECT). While it is open the song's current clip is the clip being edited, because the sound
 // editor and its menu items read everything through getCurrentClip(). What it was before goes back on the way out.
@@ -98,6 +108,11 @@ bool clipIsUsable(Clip* clip) {
 	if (clip->output != sOutput) {
 		return false;
 	}
+	// Fix #27: a pending overdub is a placeholder that Stop or the next launch deletes. The knobs and the menu go to
+	// one of the track's real clips instead (edits still reach the overdub too, as it is on the track).
+	if (clip->isPendingOverdub) {
+		return false;
+	}
 	if (sOutput->type == OutputType::KIT && sDrumRow) {
 		Kit* kit = static_cast<Kit*>(sOutput);
 		if (!kit->selectedDrum || clip->type != ClipType::INSTRUMENT) {
@@ -124,6 +139,7 @@ Clip* pickClipForKnobs(Clip* preferred) {
 void retarget(Clip* preferred) {
 	// A null clip leaves the knobs inert, which is the safe outcome when the track has nothing to act on.
 	sKnobClip = pickClipForKnobs(preferred);
+	sKnobsLost = false;
 	view.setActiveModControllableTimelineCounter(sKnobClip);
 	uiNeedsRendering(&sessionView);
 }
@@ -138,17 +154,41 @@ void refreshGoldKnobIndicators() {
 	view.setModLedStates();
 }
 
+/// True if `clip` is one of the current song's clips (session or arrangement-only). Compares pointers only.
+bool clipIsInCurrentSong(Clip const* clip) {
+	if (!clip || !currentSong) {
+		return false;
+	}
+	for (ClipArray* array : {&currentSong->sessionClips, &currentSong->arrangementOnlyClips}) {
+		for (int32_t i = 0; i < array->getNumElements(); i++) {
+			if (array->getClipAtIndex(i) == clip) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 /// Puts back what opening the Track Edit menu borrowed. Safe to call when the menu is not open.
+/// Fix #6 (review 4.2): only writes into clips that are still in the current song. If the song changed under the
+/// menu, the borrowed things went with the old song and there is nothing to give back.
 void restoreAfterMenu() {
 	if (!sMenuClip) {
 		return;
 	}
-	if (sMenuKitClip) {
-		sMenuKitClip->affectEntire = sMenuSavedClipAffectEntire;
-		sMenuKitClip = nullptr;
+	if (clipIsInCurrentSong(sMenuClip)) {
+		if (sMenuKitClip && clipIsInCurrentSong(sMenuKitClip)) {
+			sMenuKitClip->affectEntire = sMenuSavedClipAffectEntire;
+		}
+		// The clip that was current before the menu opened (possibly none). Leave the song's current clip alone if
+		// that one has gone, rather than pointing the song at a clip it doesn't have.
+		if (!sMenuSavedCurrentClip || clipIsInCurrentSong(sMenuSavedCurrentClip)) {
+			currentSong->setCurrentClip(sMenuSavedCurrentClip);
+		}
 	}
-	currentSong->setCurrentClip(sMenuSavedCurrentClip);
+	sMenuKitClip = nullptr;
 	sMenuClip = nullptr;
+	sMenuClipGone = false;
 	sMenuSavedCurrentClip = nullptr;
 }
 
@@ -215,7 +255,8 @@ char const* statusText() {
 	if (!sModeOn) {
 		return nullptr;
 	}
-	if (!sOutput) {
+	// Fix #27: never read a track that has left the song (forgetOutput() normally clears it first).
+	if (!sOutput || !outputStillExists(sOutput)) {
 		return "PICK A TRACK";
 	}
 	if (sOutput->type == OutputType::KIT) {
@@ -240,7 +281,10 @@ void toggleMode() {
 	}
 
 	sModeOn = true;
+	sModeSong = currentSong;
 	sOutput = nullptr;
+	sKnobClip = nullptr;
+	sKnobsLost = false;
 	sDrumRow = false;
 
 	// Song-wide knobs would otherwise be what the gold knobs reach. Put the song's flag back on the way out.
@@ -262,11 +306,16 @@ void exitMode() {
 	sModeOn = false;
 	sOutput = nullptr;
 	sKnobClip = nullptr;
+	sKnobsLost = false;
 	sDrumRow = false;
 	sPropagating = false;
 	view.blinkOn = false;
 
-	currentSong->affectEntire = sSavedAffectEntire;
+	// The song's own flag goes back only into the song it was taken from (fix #6, review 4.2).
+	if (currentSong && currentSong == sModeSong) {
+		currentSong->affectEntire = sSavedAffectEntire;
+	}
+	sModeSong = nullptr;
 
 	if (getRootUI() == &sessionView) {
 		view.setActiveModControllableTimelineCounter(currentSong);
@@ -294,6 +343,34 @@ void selectOutput(Output* output, Clip* preferred) {
 	retarget(preferred);
 	refreshScreen();
 	refreshGoldKnobIndicators();
+}
+
+bool openLoad() {
+	if (!sModeOn) {
+		return false;
+	}
+	if (sMenuClip) {
+		return true; // the track's menu is open; LOAD waits until it is closed
+	}
+	if (sOutput && !outputStillExists(sOutput)) {
+		sOutput = nullptr;
+	}
+	if (!sOutput) {
+		display->displayPopup("PICK A TRACK");
+		return true;
+	}
+	if (sOutput->type != OutputType::SYNTH && sOutput->type != OutputType::KIT) {
+		display->displayPopup("NO PRESETS");
+		return true;
+	}
+	Instrument* instrument = static_cast<Instrument*>(sOutput);
+	const OutputType type = sOutput->type;
+	exitMode();
+	actionLogger.deleteAllLogs();
+	// No clip: the browser swaps the whole instrument, as the arranger's LOAD does.
+	loadInstrumentPresetUI.setupLoadInstrument(type, instrument, nullptr);
+	openUI(&loadInstrumentPresetUI);
+	return true;
 }
 
 bool openMenu() {
@@ -356,13 +433,40 @@ Clip* menuClip() {
 	return sMenuClip;
 }
 
+void forgetSong() {
+	const bool wasOn = sModeOn || sMenuClip != nullptr;
+	sModeOn = false;
+	sModeSong = nullptr;
+	sOutput = nullptr;
+	sKnobClip = nullptr;
+	sKnobsLost = false;
+	sDrumRow = false;
+	sPropagating = false;
+	sSavedAffectEntire = false;
+	sMenuClip = nullptr;
+	sMenuClipGone = false;
+	sMenuSavedCurrentClip = nullptr;
+	sMenuKitClip = nullptr;
+	sMenuSavedClipAffectEntire = false;
+	if (wasOn) {
+		view.blinkOn = false;
+		soundEditor.setupKitGlobalFXMenu = false;
+	}
+}
+
 bool returnFromMenu() {
 	if (!sMenuClip) {
 		return false;
 	}
 	Clip* clip = sMenuClip;
+	// Fix #6 (review 4.2): a song change (NEXT_SONG command, song launch) can happen with the menu open. Then the
+	// clip belongs to a song that has gone; forget everything rather than write into it or aim the knobs at it.
+	if (sMenuClipGone || currentSong != sModeSong || !clipIsInCurrentSong(clip)) {
+		forgetSong();
+		return false;
+	}
 	restoreAfterMenu();
-	if (!sModeOn || !sOutput) {
+	if (!sModeOn || !sOutput || !outputStillExists(sOutput)) {
 		return false;
 	}
 	// The clip came from the track a moment ago and nothing in the menu deletes clips, so it is safe to aim at.
@@ -374,7 +478,79 @@ bool returnFromMenu() {
 	return true;
 }
 
+void forgetClip(Clip const* clip) {
+	if (!clip) {
+		return;
+	}
+	// The menu's borrowed things (fix #6 gives them back only if still in the song; this makes that certain).
+	if (clip == sMenuKitClip) {
+		sMenuKitClip = nullptr;
+	}
+	if (sMenuClip && clip == sMenuClip) {
+		sMenuClipGone = true;
+	}
+	if (!sModeOn) {
+		return;
+	}
+	// The view's knobs may be on this clip, or on the clone being recorded into the arrangement from it
+	// (getTimelineCounterToRecordTo). Either way, if they are on the clip that is going, take them off it now:
+	// a knob turn would otherwise write into it after the undo log frees it.
+	TimelineCounter const* viewTarget = view.activeModControllableModelStack.getTimelineCounterAllowNull();
+	bool viewOnIt = viewTarget && viewTarget == static_cast<TimelineCounter const*>(clip);
+	if (clip == sKnobClip || viewOnIt) {
+		sKnobClip = nullptr;
+		sKnobsLost = true;
+		if (viewOnIt) {
+			view.setActiveModControllableTimelineCounter(nullptr, false);
+		}
+	}
+}
+
+void forgetOutput(Output const* output) {
+	if (!sModeOn || !output || output != sOutput) {
+		return;
+	}
+	sOutput = nullptr;
+	sDrumRow = false;
+	sKnobsLost = true;
+	// Its clips have normally been forgotten already; make sure the knobs are not left on one of them.
+	if (sKnobClip) {
+		TimelineCounter const* viewTarget = view.activeModControllableModelStack.getTimelineCounterAllowNull();
+		if (viewTarget && viewTarget == static_cast<TimelineCounter const*>(sKnobClip)) {
+			view.setActiveModControllableTimelineCounter(nullptr, false);
+		}
+		sKnobClip = nullptr;
+	}
+}
+
+bool reaimIfLost() {
+	if (!sModeOn || !sKnobsLost || sMenuClip) {
+		return false;
+	}
+	if (getRootUI() != &sessionView || getCurrentUI() != &sessionView) {
+		return false;
+	}
+	sKnobsLost = false;
+	if (sOutput && !outputStillExists(sOutput)) {
+		sOutput = nullptr;
+	}
+	if (sOutput) {
+		retarget(nullptr);
+	}
+	else {
+		sKnobClip = nullptr;
+		view.setActiveModControllableTimelineCounter(nullptr, false);
+		uiNeedsRendering(&sessionView);
+	}
+	refreshScreen();
+	refreshGoldKnobIndicators();
+	return true;
+}
+
 void toggleKitTarget() {
+	if (sModeOn && sOutput && !outputStillExists(sOutput)) {
+		sOutput = nullptr; // review 4.3: the picked track was deleted (undo) since it was picked
+	}
 	if (!sModeOn || !sOutput || sOutput->type != OutputType::KIT) {
 		return;
 	}

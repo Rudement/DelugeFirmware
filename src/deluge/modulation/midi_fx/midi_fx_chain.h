@@ -77,6 +77,13 @@ public:
 	/// Returns true when there are still notes to release and the four note-off slots ran out.
 	bool flush(const MidiFxContext& context, ArpReturnInstruction& instruction);
 
+	/// Call after every noteOnPostArp, from the one place MIDI and CV send note-ons
+	/// (NonAudioInstrument::dispatchArpNoteOns). See MidiFx::onNoteOnDispatched.
+	void onNoteOnDispatched(const ArpNote& note);
+
+	/// True while any effect still needs render() calls - see MidiFx::wantsRender.
+	[[nodiscard]] bool wantsRender() const;
+
 	/// The records this chain's effects issued for notes that outlive their key. Const, because
 	/// the only caller outside the chain is the MPE member-channel survey in
 	/// `MIDIInstrument::noteOnPostArp`, which counts them and must not disturb them.

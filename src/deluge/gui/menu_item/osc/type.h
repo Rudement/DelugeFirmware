@@ -16,10 +16,12 @@
  */
 #pragma once
 #include "definitions_cxx.hpp"
+#include "gui/menu_item/elixir/elixir.h"
 #include "gui/menu_item/formatted_title.h"
 #include "gui/menu_item/selection.h"
 #include "gui/menu_item/submenu.h"
 #include "gui/ui/sound_editor.h"
+#include "gui/views/view.h"
 #include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
 #include "modulation/params/param.h"
@@ -49,6 +51,11 @@ public:
 		return !soundEditor.editingKit() && sourceId_ == 0
 		       && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnablePlaitsEngine);
 	}
+	/// Elixir is source-0-only too, but unlike DX7 and Bouls it is offered in kits: a kit row is where
+	/// a drum voice belongs.
+	bool mayUseElixir() const {
+		return sourceId_ == 0 && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnableElixirDrums);
+	}
 
 	/// The OscTypes currently on offer, in the order getOptions() lists them.
 	///
@@ -57,9 +64,10 @@ public:
 	/// from Community Features, so the mapping is looked up instead of computed. Add a type in both
 	/// this list and getOptions(), in the same position, and nothing else needs touching.
 	deluge::vector<OscType> offeredTypes() const {
-		deluge::vector<OscType> types = {OscType::SINE,       OscType::TRIANGLE, OscType::SQUARE,
-		                                 OscType::ANALOG_SQUARE, OscType::SAW,   OscType::ANALOG_SAW_2,
-		                                 OscType::WAVETABLE};
+		deluge::vector<OscType> types = {
+		    OscType::SINE,         OscType::TRIANGLE,    OscType::SQUARE,   OscType::ANALOG_SQUARE, OscType::SAW,
+		    OscType::ANALOG_SAW_2, OscType::HALF_SINE,   OscType::PARABOLA, OscType::TRAPEZOID,     OscType::SHARK_FIN,
+		    OscType::CZ_SAW_PULSE, OscType::CZ_RESONANT, OscType::WAVETABLE};
 		if (soundEditor.currentSound->getSynthMode() == SynthMode::RINGMOD) {
 			return types;
 		}
@@ -69,6 +77,9 @@ public:
 		}
 		if (mayUsePlaits()) {
 			types.emplace_back(OscType::PLAITS);
+		}
+		if (mayUseElixir()) {
+			types.emplace_back(OscType::ELIXIR);
 		}
 		if (AudioEngine::micPluggedIn || AudioEngine::lineInPluggedIn) {
 			types.emplace_back(OscType::INPUT_L);
@@ -106,6 +117,7 @@ public:
 		    OscType::SAMPLE,
 		    OscType::DX7,
 		    OscType::PLAITS,
+		    OscType::ELIXIR,
 
 		    // Haven't actually really determined if this needs to be here - maybe not?
 		    OscType::WAVETABLE,
@@ -119,6 +131,22 @@ public:
 
 		if (newValue == OscType::PLAITS && oldValue != OscType::PLAITS) {
 			startPlaitsAtNoon();
+		}
+		if (newValue == OscType::ELIXIR && oldValue != OscType::ELIXIR) {
+			// Decay and Tone borrow two params whose Deluge defaults (both 0) would mean "no decay".
+			// Give an untouched sound its model's LXR init values; leave set or automated ones alone.
+			const auto model = static_cast<dsp::elixir::Model>(soundEditor.currentSound->sources[0].elixirPatch.model
+			                                                   % dsp::elixir::kNumModels);
+			elixir::applyModelMacroDefaults(*soundEditor.currentSound, *soundEditor.currentParamManager, model, true);
+		}
+		if (sourceId_ == 0 && (newValue == OscType::ELIXIR) != (oldValue == OscType::ELIXIR)) {
+			// The gold knobs follow: Elixir's filter, envelope, LFO, tone and drive, or back to stock.
+			soundEditor.currentSound->setElixirKnobs(newValue == OscType::ELIXIR);
+			if (newValue == OscType::ELIXIR) {
+				// Drum hits first when the CPU runs short: a cut drum is a dropout, a cut pad voice isn't.
+				soundEditor.currentSound->voicePriority = VoicePriority::HIGH;
+			}
+			view.setKnobIndicatorLevels();
 		}
 
 		if (oldValue == OscType::SQUARE || newValue == OscType::SQUARE) {
@@ -138,6 +166,12 @@ public:
 		    l10n::getView(STRING_FOR_ANALOG_SQUARE), //<
 		    l10n::getView(STRING_FOR_SAW),           //<
 		    l10n::getView(STRING_FOR_ANALOG_SAW),    //<
+		    l10n::getView(STRING_FOR_HALF_SINE),     //<
+		    l10n::getView(STRING_FOR_PARABOLA),      //<
+		    l10n::getView(STRING_FOR_TRAPEZOID),     //<
+		    l10n::getView(STRING_FOR_SHARK_FIN),     //<
+		    l10n::getView(STRING_FOR_CZ_SAW_PULSE),  //<
+		    l10n::getView(STRING_FOR_CZ_RESONANT),   //<
 		    l10n::getView(STRING_FOR_WAVETABLE),     //<
 		};
 
@@ -153,6 +187,10 @@ public:
 
 		if (mayUsePlaits()) {
 			options.emplace_back(l10n::getView(STRING_FOR_PLAITS));
+		}
+
+		if (mayUseElixir()) {
+			options.emplace_back(l10n::getView(STRING_FOR_ELIXIR));
 		}
 
 		if (AudioEngine::micPluggedIn || AudioEngine::lineInPluggedIn) {
@@ -180,6 +218,9 @@ public:
 		if (oscType == OscType::PLAITS) {
 			return &plaitsMenu;
 		}
+		if (oscType == OscType::ELIXIR) {
+			return elixir::elixirMenuToOpen();
+		}
 		return nullptr;
 	}
 
@@ -189,7 +230,7 @@ public:
 		oled_canvas::Canvas& image = OLED::main;
 
 		const OscType osc_type = soundEditor.currentSound->sources[sourceId_].oscType;
-		if (osc_type == OscType::DX7) {
+		if (osc_type == OscType::DX7 || osc_type == OscType::ELIXIR) {
 			const auto option = getOptions(OptType::FULL)[getValue()].data();
 			return image.drawStringCentered(option, slot.start_x, slot.start_y + kHorizontalMenuSlotYOffset + 5,
 			                                kTextTitleSpacingX, kTextTitleSizeY, slot.width);
@@ -207,6 +248,18 @@ public:
 			case OscType::SAW:
 			case OscType::ANALOG_SAW_2:
 				return OLED::sawIcon;
+			case OscType::HALF_SINE:
+				return OLED::halfSineIcon;
+			case OscType::PARABOLA:
+				return OLED::parabolaIcon;
+			case OscType::TRAPEZOID:
+				return OLED::trapezoidIcon;
+			case OscType::SHARK_FIN:
+				return OLED::sharkFinIcon;
+			case OscType::CZ_SAW_PULSE:
+				return OLED::czSawPulseIcon;
+			case OscType::CZ_RESONANT:
+				return OLED::czResonantIcon;
 			case OscType::SAMPLE:
 				return OLED::sampleIcon;
 			case OscType::INPUT_STEREO:

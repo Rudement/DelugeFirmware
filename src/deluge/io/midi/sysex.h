@@ -59,6 +59,7 @@ enum SysexCommands : uint8_t {
 	ChordState = 0x43, // Chroma: outbound chord-state push on every NORMAL palette pick (key + voiced notes + ctx)
 	ChordApply = 0x44, // Chroma: INBOUND voicing-mod apply (host -> Deluge). Write direction; see hid_sysex.cpp.
 	ActiveView = 0x45, // Chroma: outbound active-view push on UI change (host auto-follows: Learn jumps to the screen)
+	KnobNames = 0x4B,  // Knob Layer: 00 = the controller asks for the knob names; 01 = the names (Deluge -> controller)
 	Pong = 0x7F        // Pong reply
 };
 

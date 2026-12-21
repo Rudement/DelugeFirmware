@@ -15,6 +15,7 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "playback/playback_handler.h"
 #include "model/instrument/non_audio_instrument.h"
 #include "definitions_cxx.hpp"
 #include "dsp/stereo_sample.h"
@@ -93,13 +94,21 @@ void NonAudioInstrument::sendNote(ModelStackWithThreeMainThings* modelStack, boo
 		// Run everything by the Arp...
 		arpeggiator.noteOn(arpSettings, noteCodePreArp, velocity, &instruction, fromMIDIChannel, mpeValues);
 
+		const bool arpGaveNoOffs = instruction.noteCodeOffPostArp[0] == ARP_NOTE_NONE;
+
 		// Note-event seam. After the arp, before the dispatch, arp on or off.
-		if (!runMidiFxOnNoteEvent(instruction)) {
+		const bool keepNote = runMidiFxOnNoteEvent(instruction);
+
+		// The original code processed only note-ons on this path, so any note-offs the arp returned alongside a
+		// note-on are still dropped. Fix #31: but a note-off the MIDI FX chain added - Gate Time releasing an earlier
+		// held note of the same pitch - goes out first, on a MIDI track. Gear that stacks same-key note-ons kept the
+		// extra note on otherwise. CV can't stack notes, so CV is left as it was.
+		if (arpGaveNoOffs && type == OutputType::MIDI_OUT) {
+			dispatchArpNoteOffs(instruction, kDefaultLiftValue);
+		}
+		if (!keepNote) {
 			return;
 		}
-
-		// Deliberately no note-offs here: the original code processed only note-ons on this path,
-		// so any note-offs the arp returned alongside a note-on were dropped. Preserved as-is.
 		dispatchArpNoteOns(instruction, ArpNoteStatusUpdate::AFTER_NOTE_ON);
 	}
 
@@ -177,15 +186,22 @@ int32_t NonAudioInstrument::doTickForwardForArp(ModelStack* modelStack, int32_t 
 	int32_t ticksTilNextArpEvent = arpeggiator.doTickForward(&((InstrumentClip*)activeClip)->arpSettings, &instruction,
 	                                                         currentPos, activeClip->currentlyPlayingReversed);
 
+	// Review 2.3: see SoundInstrument::doTickForwardForArp.
 	deluge::modulation::midi_fx::MidiFxContext midiFxContext{
 	    .settings = &((InstrumentClip*)activeClip)->midiFxSettings,
-	    .arpIsOn = !ArpeggiatorBase::arpIsOff(&((InstrumentClip*)activeClip)->arpSettings)};
+	    .arpIsOn = !ArpeggiatorBase::arpIsOff(&((InstrumentClip*)activeClip)->arpSettings),
+	    .reversed = activeClip->currentlyPlayingReversed && modelStack->song->isClipActive(activeClip),
+	    .songTick = playbackHandler.lastSwungTickActioned};
 	int32_t ticksTilNextFxEvent = midiFx.tick(midiFxContext, currentPos, instruction);
 	(void)midiFx.onNoteEvent(midiFxContext, instruction);
 
 	// kDefaultLiftValue: is there some better option? The lift event wouldn't have occurred yet...
 	dispatchArpNoteOffs(instruction, kDefaultLiftValue);
-	dispatchArpNoteOns(instruction, ArpNoteStatusUpdate::NONE);
+	// AFTER_NOTE_ON, as renderOutput and sendNote do. This path used to leave the note PENDING (upstream never set
+	// the status here), so the next render's handlePendingNotes() sent the same note-on a second time: every synced
+	// arp step on a MIDI or CV track went out as two note-ons and one note-off. Internal synths shrug that off; an
+	// external synth holds the note, and its own arpeggiator keeps playing after Stop until Panic.
+	dispatchArpNoteOns(instruction, ArpNoteStatusUpdate::AFTER_NOTE_ON);
 
 	return std::min(ticksTilNextArpEvent, ticksTilNextFxEvent);
 }
@@ -237,6 +253,10 @@ void NonAudioInstrument::dispatchArpNoteOns(ArpReturnInstruction& instruction, A
 			instruction.arpNoteOn->noteStatus[n] = ArpNoteStatus::PLAYING;
 		}
 	}
+	// noteOnPostArp has now chosen this note's output channel (its MPE member channel, on an MPE
+	// output). MIDI FX that copied the note before it was sent (Gate Time, Retrig) take it now,
+	// so the note-offs they send later go to the channel the note is actually on.
+	midiFx.onNoteOnDispatched(*instruction.arpNoteOn);
 }
 
 // Unlike other Outputs, these don't have ParamManagers backed up at the Song level

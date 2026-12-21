@@ -189,7 +189,7 @@ int32_t soundingNoteFor(InstrumentClip* clip, NoteRow* noteRow, int32_t writtenO
 	// Same gate as every other MIDI FX: the page's own switch AND the master switch, so one toggle
 	// silences the whole group the way a user expects.
 	deluge::modulation::midi_fx::MidiFxSettings const* settings = clip->midiFxSettingsForRow(noteRow);
-	if (settings == nullptr || !settings->enabled || !settings->harmonize) {
+	if (settings == nullptr || !settings->isOn() || !settings->harmonize) {
 		return written;
 	}
 

@@ -16,6 +16,7 @@
  */
 
 #include "model/clip/instrument_clip.h"
+#include "processing/sound/sound_drum.h"
 #include "definitions_cxx.hpp"
 #include "gui/l10n/l10n.h"
 #include "gui/ui/browser/browser.h"
@@ -45,6 +46,8 @@
 #include "model/scale/scale_change.h"
 #include "model/scale/utils.h"
 #include "model/settings/runtime_feature_settings.h"
+#include "model/drum/midi_drum.h"
+#include "gui/views/instrument_clip_view.h"
 #include "model/song/song.h"
 #include "model/song/track_link.h"
 #include "modulation/arpeggiator.h"
@@ -65,6 +68,7 @@
 #include "processing/engines/audio_engine.h"
 #include "processing/engines/cv_engine.h"
 #include "processing/sound/sound_instrument.h"
+#include "storage/flash_storage.h"
 #include "storage/storage_manager.h"
 #include "util/const_functions.h"
 #include "util/firmware_version.h"
@@ -453,6 +457,7 @@ void InstrumentClip::setPos(ModelStackWithTimelineCounter* modelStack, int32_t n
 			thisNoteRow->paramManager.setPlayPos(posForParamManagers, modelStackWithThreeMainThings,
 			                                     modelStackWithThreeMainThings->isCurrentlyPlayingReversed());
 		}
+		thisNoteRow->knobParamsSetPlayPos(modelStack->addNoteRow(i, thisNoteRow), posForParamManagers);
 
 		// And now, some setting up for NoteRows with independent play-positions.
 		if (thisNoteRow->hasIndependentPlayPos()) {
@@ -579,6 +584,7 @@ void InstrumentClip::setPosForParamManagers(ModelStackWithTimelineCounter* model
 			thisNoteRow->paramManager.setPlayPos(pos, modelStackWithThreeMainThings,
 			                                     modelStackWithThreeMainThings->isCurrentlyPlayingReversed());
 		}
+		thisNoteRow->knobParamsSetPlayPos(modelStack->addNoteRow(i, thisNoteRow), pos);
 	}
 
 	Clip::setPosForParamManagers(modelStack, useActualPos); // I think the order is not important here
@@ -603,6 +609,7 @@ void InstrumentClip::reGetParameterAutomation(ModelStackWithTimelineCounter* mod
 			thisNoteRow->paramManager.setPlayPos(actualPos, modelStackWithThreeMainThings,
 			                                     modelStackWithThreeMainThings->isCurrentlyPlayingReversed());
 		}
+		thisNoteRow->knobParamsSetPlayPos(modelStack->addNoteRow(i, thisNoteRow), actualPos);
 	}
 }
 
@@ -743,6 +750,9 @@ void InstrumentClip::pingpongOccurred(ModelStackWithTimelineCounter* modelStack)
 			    modelStack->addNoteRowAndExtraStuff(i, thisNoteRow);
 			thisNoteRow->paramManager.notifyPingpongOccurred(modelStackWithThreeMainThings);
 		}
+		if (!thisNoteRow->hasIndependentPlayPos()) {
+			thisNoteRow->knobParamsNotifyPingpong(modelStack->addNoteRow(i, thisNoteRow));
+		}
 	}
 }
 
@@ -769,6 +779,10 @@ namespace {
 struct StrumQueueEntry {
 	InstrumentClip* clip;
 	NoteRow* noteRow;
+	/// Kit rows only (null on a melodic clip): the row's Drum, which is what identifies a kit row.
+	/// Compared, never dereferenced. Kit rows are stored inline in the row array, so after a row is
+	/// added, deleted or dragged the same index - and the same address - can hold a different drum.
+	Drum* drum;
 	int32_t noteRowId;
 	int32_t ticksTilDue;
 	uint32_t sampleSyncLength;
@@ -798,6 +812,37 @@ uint8_t strumPlaces[kMaxNumNoteOnsPending];
 
 } // namespace
 
+/// How many real ticks a strum offset takes on this row.
+///
+/// The offset is in the phrase's own ticks - it is latched as `strumOffset` and moves the note's
+/// end in the frame the row reads its notes in, which Play FX Beat Stretch and Division speed up or
+/// slow down. The queue counts real ticks. Left unconverted, a phrase read more than twice as fast
+/// reaches the note's end before the queued note-on fires: a note-off for a note that never
+/// started, then a note-on nothing turns off (review 3.1). Converted, the strum keeps its shape
+/// in the phrase: twice as fast, half as wide; half speed, twice as wide.
+///
+/// Clock Shift moves the phrase without changing its speed, so it needs nothing. Groove bends time
+/// locally and is not converted; if it ever brings a note's end ahead of its start, the stop path
+/// drops the waiting note rather than leaving it hanging.
+int32_t InstrumentClip::strumRealTicks(NoteRow const* row, int32_t phraseTicks) const {
+	const bool perRow = output != nullptr && output->type == OutputType::KIT;
+	const int32_t beatStretch = perRow ? row->playFxBeatStretch : playFxBeatStretch;
+	const int32_t division = perRow ? row->playFxDivision : playFxDivision;
+	const auto ratio = deluge::model::clock_division::ratioFor(division);
+	if (beatStretch <= 0 || ratio.num <= 0 || ratio.den <= 0
+	    || (beatStretch == kBeatStretchOff && ratio.num == ratio.den)) {
+		return phraseTicks;
+	}
+	// Phrase speed is kBeatStretchOff * num / (beatStretch * den) - see playFxAdjustedPos in
+	// note_row.cpp. Rounded down, so the note-on can only come early against its note-off, never late.
+	const int64_t real = (static_cast<int64_t>(phraseTicks) * beatStretch * ratio.den)
+	                     / (static_cast<int64_t>(kBeatStretchOff) * ratio.num);
+	if (real < 1) {
+		return 1;
+	}
+	return real > 0x3FFFFFFF ? 0x3FFFFFFF : static_cast<int32_t>(real);
+}
+
 bool InstrumentClip::strumQueueNote(int32_t noteRowId, PendingNoteOn const* source, int32_t ticksTilDue,
                                     uint8_t velocity) {
 	if (strumQueueCount >= kStrumQueueSize) {
@@ -806,6 +851,7 @@ bool InstrumentClip::strumQueueNote(int32_t noteRowId, PendingNoteOn const* sour
 	StrumQueueEntry& entry = strumQueue[strumQueueCount++];
 	entry.clip = this;
 	entry.noteRow = source->noteRow;
+	entry.drum = (output != nullptr && output->type == OutputType::KIT) ? source->noteRow->drum : nullptr;
 	entry.noteRowId = noteRowId;
 	entry.ticksTilDue = ticksTilDue;
 	entry.sampleSyncLength = source->sampleSyncLength;
@@ -831,6 +877,31 @@ void InstrumentClip::strumDropQueued(int32_t noteRowId) {
 	strumQueueCount = kept;
 }
 
+bool InstrumentClip::strumDropRow(NoteRow* row) {
+	if (strumQueueCount == 0 || row == nullptr) {
+		return false;
+	}
+	const bool isKit = output != nullptr && output->type == OutputType::KIT;
+	if (isKit && row->drum == nullptr) {
+		return false; // A kit row with no drum never queues anything.
+	}
+	bool dropped = false;
+	int32_t kept = 0;
+	for (int32_t i = 0; i < strumQueueCount; i++) {
+		const StrumQueueEntry& entry = strumQueue[i];
+		if (entry.clip == this && (isKit ? entry.drum == row->drum : entry.noteRowId == row->y)) {
+			dropped = true;
+			continue;
+		}
+		if (kept != i) {
+			strumQueue[kept] = strumQueue[i];
+		}
+		kept++;
+	}
+	strumQueueCount = kept;
+	return dropped;
+}
+
 void InstrumentClip::strumFlush() {
 	if (strumQueueCount == 0) {
 		return;
@@ -843,7 +914,9 @@ void InstrumentClip::strumFlush() {
 			// is sounding, and the stop paths would send it a note-off for a note that never
 			// started. Clearing the flag here is what makes a dropped strum tail silent rather than
 			// a stray off. STRUM-FEASIBILITY.md §8.2.
-			if (NoteRow* row = strumResolveRow(strumQueue[i].noteRowId, strumQueue[i].noteRow); row != nullptr) {
+			int32_t id;
+			if (NoteRow* row = strumResolveRow(strumQueue[i].noteRowId, strumQueue[i].noteRow, strumQueue[i].drum, &id);
+			    row != nullptr) {
 				row->sequenced = false;
 				row->strumOffset = 0;
 			}
@@ -878,24 +951,32 @@ void InstrumentClip::strumCountDown(int32_t numTicks) {
 	}
 }
 
-NoteRow* InstrumentClip::strumResolveRow(int32_t noteRowId, NoteRow* expected) {
+NoteRow* InstrumentClip::strumResolveRow(int32_t noteRowId, NoteRow* expected, Drum* drum, int32_t* getId) {
 	// Deliberately not getNoteRowFromId(). That one FREEZES with E177 on a Kit index that is no
 	// longer in range - which is the exact thing that happens when a row is deleted while a strum
 	// is in flight - and on a melodic clip it will happily *create* the row it was asked for. Both
 	// are right for the sequencer's own lookups and wrong for a lookup whose correct answer may be
 	// "that row is gone".
-	NoteRow* found = nullptr;
+	*getId = noteRowId;
 	if (output != nullptr && output->type == OutputType::KIT) {
-		if (noteRowId >= 0 && noteRowId < noteRows.getNumElements()) {
-			found = noteRows.getElement(noteRowId);
+		// By Drum, not by index or address. Kit rows sit inline in the row array: add or delete a
+		// row above this one and the same index - at the same address - holds a different drum, so
+		// an index-plus-pointer check passes and the wrong drum plays (review 3.8). The Drum is only
+		// compared here; getNoteRowForDrum compares pointers and never dereferences it.
+		if (drum == nullptr) {
+			return nullptr;
 		}
+		int32_t index = -1;
+		NoteRow* found = getNoteRowForDrum(drum, &index);
+		if (found == nullptr || index < 0) {
+			return nullptr;
+		}
+		*getId = index;
+		return found;
 	}
-	else {
-		found = getNoteRowForYNote(noteRowId);
-	}
-	// The identity check. On a Kit the id is a row *index*, so after a deletion it can name a real
-	// row that is simply the wrong one; requiring the pointer to match as well turns that from a
-	// drum hit you cannot explain into a dropped note.
+	// Melodic: the id is the pitch, which is what keys the rows, and the row must still be the one
+	// that was queued.
+	NoteRow* found = getNoteRowForYNote(noteRowId);
 	return found == expected ? found : nullptr;
 }
 
@@ -920,9 +1001,23 @@ void InstrumentClip::strumDrainDue(ModelStackWithTimelineCounter* modelStack) {
 	strumQueueCount = kept;
 
 	for (int32_t i = 0; i < dueCount; i++) {
-		NoteRow* noteRow = strumResolveRow(strumDue[i].noteRowId, strumDue[i].noteRow);
+		int32_t noteRowId;
+		NoteRow* noteRow = strumResolveRow(strumDue[i].noteRowId, strumDue[i].noteRow, strumDue[i].drum, &noteRowId);
 		if (noteRow == nullptr) {
 			continue; // The row went away mid-strum. Nothing sounded, so there is nothing to undo.
+		}
+		// The row must still be waiting for this note. Every stop path clears `sequenced` (and,
+		// through stopCurrentlyPlayingNote, drops the entry too); a note-on sent to a row that has
+		// already been stopped is a note nothing will ever turn off (review 3.1).
+		if (!noteRow->sequenced) {
+			continue;
+		}
+		// Muted or solo-silenced while it waited. A silent row never looks for its note end, so
+		// this note would never be turned off either. Nothing sounded: forget the note.
+		if (noteRow->isSilent()) {
+			noteRow->sequenced = false;
+			noteRow->strumOffset = 0;
+			continue;
 		}
 
 		// Rebuilt rather than stored whole: the conditions - probability, iterance, Fill - were all
@@ -930,7 +1025,7 @@ void InstrumentClip::strumDrainDue(ModelStackWithTimelineCounter* modelStack) {
 		// passed them. Re-asking here would give a different answer on the second roll.
 		PendingNoteOn pending;
 		pending.noteRow = noteRow;
-		pending.noteRowId = strumDue[i].noteRowId;
+		pending.noteRowId = noteRowId;
 		pending.sampleSyncLength = strumDue[i].sampleSyncLength;
 		pending.notePos = 0;
 		pending.ticksLate = strumDue[i].ticksLate;
@@ -1168,7 +1263,7 @@ doNewProbability:
 				// case. See SPICE-DICE-FEASIBILITY.md §1 and §8.
 				if (conditionPassed && pendingNoteOnList.pendingNoteOns[i].fill != FillMode::FILL) {
 					const auto* midiFx = midiFxSettingsForRow(pendingNoteOnList.pendingNoteOns[i].noteRow);
-					if (midiFx != nullptr && midiFx->enabled
+					if (midiFx != nullptr && midiFx->isOn()
 					    && midiFx->spiceAmount != deluge::modulation::midi_fx::spice::kAmountOff) {
 						if (deluge::modulation::midi_fx::spice::dropsStep(
 						        midiFx->spiceAmount, midiFx->spiceDice, pendingNoteOnList.pendingNoteOns[i].noteRowId,
@@ -1205,7 +1300,8 @@ doNewProbability:
 		// patching master volume to Random; a second route to the same result would be a duplicate
 		// with different arithmetic. SPREAD-FEASIBILITY.md §11.
 		namespace spread = deluge::modulation::midi_fx::spread;
-		if (spreadVelocity != spread::kOff && output != nullptr && output->type != OutputType::KIT) {
+		if (spreadVelocity != spread::kOff && output != nullptr && output->type != OutputType::KIT
+		    && deluge::modulation::midi_fx::masterSwitchOn()) {
 			for (int32_t s = 0; s < numSurvivors; s++) {
 				PendingNoteOn* pending = &pendingNoteOnList.pendingNoteOns[strumSurvivors[s]];
 				pending->velocity =
@@ -1234,7 +1330,8 @@ doNewProbability:
 		namespace strum = deluge::modulation::midi_fx::strum;
 		const bool strumming =
 		    numSurvivors > 1 && strumAmount != strum::kAmountOff && arpSettings.mode == ArpMode::OFF
-		    && runtimeFeatureSettings.get(RuntimeFeatureSettingType::Strum) == RuntimeFeatureStateToggle::On;
+		    && runtimeFeatureSettings.get(RuntimeFeatureSettingType::Strum) == RuntimeFeatureStateToggle::On
+		    && deluge::modulation::midi_fx::masterSwitchOn();
 
 		if (!strumming) {
 			for (int32_t s = 0; s < numSurvivors; s++) {
@@ -1298,7 +1395,9 @@ doNewProbability:
 				// unrelated row's strum tail is not cut short at the same time.
 				strumDropQueued(pending->noteRowId);
 
-				if (offset <= 0 || !strumQueueNote(pending->noteRowId, pending, offset, pending->velocity)) {
+				if (offset <= 0
+				    || !strumQueueNote(pending->noteRowId, pending, strumRealTicks(pending->noteRow, offset),
+				                       pending->velocity)) {
 					// Either this note leads the chord, or the table is full. A note that arrives
 					// unstrummed is a far smaller fault than a note that never arrives.
 					pending->noteRow->strumOffset = 0;
@@ -1334,6 +1433,9 @@ void InstrumentClip::sendPendingNoteOn(ModelStackWithTimelineCounter* modelStack
 	pendingNoteOn->noteRow->getMPEValues(modelStackWithNoteRow, mpeValues);
 
 	if (output->type == OutputType::KIT) {
+		if (pendingNoteOn->noteRow->drum == nullptr) {
+			return; // A kit row with no drum has nothing to play (review 3.8).
+		}
 		ModelStackWithThreeMainThings* modelStackWithThreeMainThings = modelStackWithNoteRow->addOtherTwoThings(
 		    pendingNoteOn->noteRow->drum->toModControllable(), &pendingNoteOn->noteRow->paramManager);
 
@@ -1365,7 +1467,8 @@ void InstrumentClip::sendPendingNoteOn(ModelStackWithTimelineCounter* modelStack
 		    static_cast<int16_t>(deluge::modulation::midi_fx::pitch_source::soundingNoteFor(
 		                             this, pendingNoteOn->noteRow, pendingNoteOn->noteRowId, pendingNoteOn->notePos)
 		                         + pendingNoteOn->noteRow->loopRemixTranspose_);
-		if (spreadOctave != deluge::modulation::midi_fx::spread::kOff) {
+		if (spreadOctave != deluge::modulation::midi_fx::spread::kOff
+		    && deluge::modulation::midi_fx::masterSwitchOn()) {
 			pendingNoteOn->noteRow->soundingNoteCode = static_cast<int16_t>(
 			    deluge::modulation::midi_fx::spread::octave(pendingNoteOn->noteRow->soundingNoteCode, spreadOctave,
 			                                                pendingNoteOn->noteRowId, pendingNoteOn->notePos));
@@ -1640,10 +1743,20 @@ void InstrumentClip::expectNoFurtherTicks(Song* song, bool actuallySoundChange) 
 	ModelStackWithTimelineCounter* modelStack =
 	    setupModelStackWithTimelineCounter(modelStackMemory, song, this); // TODO: make caller supply this
 
-	stopAllNotesPlaying(modelStack, actuallySoundChange && !currentlyRecordingLinearly); // Stop all sound
+	// Rudement stop sweep (below) releases notes only when the stop above really silences this clip. During an
+	// arrangement-recording hand-off (clone, end of recording, undo) actuallySoundChange is false and the notes
+	// carry on in the other clip - sweeping then cut a long note on the external synth.
+	const bool reallyStopping = actuallySoundChange && !currentlyRecordingLinearly;
+
+	stopAllNotesPlaying(modelStack, reallyStopping); // Stop all sound
 
 	// Transport stop / clip stop. Nothing the MIDI FX chain had scheduled is going to arrive now,
 	// and anything it already sent needs releasing.
+	//
+	// Fix #28: not on an arrangement-recording hand-off (clone, end of recording, undo - actuallySoundChange false).
+	// The notes carry on in the other clip, and the chain's state lives on the instrument / drum, so a flush there
+	// cut Gate Time > 100 % notes, Delay tails and Retrig rolls mid-recording. A real stop while recording linearly
+	// still flushes, as it always has.
 	//
 	// Type-switch rather than dynamic_cast: the build is -fno-rtti (CMakeLists.txt:183), and this
 	// is the idiom the rest of the file already uses. A Kit is not a MelodicInstrument, so it gets
@@ -1651,12 +1764,37 @@ void InstrumentClip::expectNoFurtherTicks(Song* song, bool actuallySoundChange) 
 	if (output != nullptr) {
 		if (output->type == OutputType::SYNTH || output->type == OutputType::MIDI_OUT
 		    || output->type == OutputType::CV) {
-			((MelodicInstrument*)output)->flushMidiFx();
+			if (actuallySoundChange) {
+				((MelodicInstrument*)output)->flushMidiFx();
+			}
+			// Rudement stop sweep: a clip stopping or being muted releases any sequenced note of its own that
+			// is still on at the MIDI output - one whose note-off went astray upstream. Live notes untouched.
+			if (!reallyStopping) {}
+			else if (output->type == OutputType::MIDI_OUT) {
+				((MIDIInstrument*)output)->releaseHangingNotes(this);
+			}
+			else if (output->type == OutputType::SYNTH) {
+				((SoundInstrument*)output)->releaseHangingMidiOut(this); // SOUND > MIDI > CHANNEL
+				// Fix #29: an endless Elixir voice (Attack or Decay 127) ignores the note-off above. Stop already fades
+				// them; a clip stopping or being muted (pad, CC 89, another clip launched, arranger clip ending) too.
+				((SoundInstrument*)output)->fadeOutEndlessElixirVoices();
+			}
 		}
 		else if (output->type == OutputType::KIT) {
 			Kit* kit = (Kit*)output;
 			for (Drum* thisDrum = kit->firstDrum; thisDrum != nullptr; thisDrum = thisDrum->next) {
-				thisDrum->flushMidiFx();
+				if (actuallySoundChange) {
+					thisDrum->flushMidiFx();
+				}
+				// Rudement stop sweep, per row: kit MIDI rows, and sound rows with SOUND > MIDI > CHANNEL.
+				if (!reallyStopping) {}
+				else if (thisDrum->type == DrumType::SOUND) {
+					((SoundDrum*)thisDrum)->releaseHangingMidiOut(this);
+					((SoundDrum*)thisDrum)->fadeOutEndlessElixirVoices(); // fix #29, as above
+				}
+				else if (thisDrum->type == DrumType::MIDI) {
+					((MIDIDrum*)thisDrum)->releaseHangingNotes(this);
+				}
 			}
 		}
 	}
@@ -1677,6 +1815,7 @@ void InstrumentClip::expectNoFurtherTicks(Song* song, bool actuallySoundChange) 
 				        ->addOtherTwoThings(thisNoteRow->drum->toModControllable(), &thisNoteRow->paramManager);
 				thisNoteRow->paramManager.expectNoFurtherTicks(modelStackWithThreeMainThingsForNoteRow);
 			}
+			thisNoteRow->knobParamsExpectNoFurtherTicks(modelStack->addNoteRow(i, thisNoteRow));
 		}
 	}
 
@@ -1749,8 +1888,13 @@ NoteRow* InstrumentClip::createNewNoteRowForKit(ModelStackWithTimelineCounter* m
 	return newNoteRow;
 }
 
-RGB InstrumentClip::getMainColourFromY(int32_t yNote, int8_t noteRowColourOffset) {
-	return RGB::fromHue((yNote + colourOffset + noteRowColourOffset) * -8 / 3);
+RGB InstrumentClip::getMainColourFromY(int32_t yNote, int32_t rowColour) {
+	// rowColour is in thirds of a hue step (see NoteRow::getColourPacked). This is the stock
+	// (yNote + colourOffset + rowOffset) * -8 / 3, but rounded down rather than toward zero, so every fine-hue click
+	// moves exactly one step even where the sum crosses zero (stock could land 1/192 of the wheel off there).
+	int32_t thirds = -(((yNote + colourOffset) * 8) + rowColour);
+	int32_t hue = (thirds >= 0) ? thirds / 3 : -((-thirds + 2) / 3);
+	return RGB::fromHue(hue + colourFine);
 }
 
 void InstrumentClip::replaceMusicalMode(const ScaleChange& changes, ModelStackWithTimelineCounter* modelStack) {
@@ -1999,7 +2143,7 @@ bool InstrumentClip::renderAsSingleRow(ModelStackWithTimelineCounter* modelStack
 			yNote = thisNoteRow->y;
 		}
 
-		RGB mainColour = getMainColourFromY(yNote, thisNoteRow->getColourOffset(this));
+		RGB mainColour = getMainColourFromY(yNote, thisNoteRow->getColourPacked(this));
 		RGB tailColour = mainColour.forTail();
 		RGB blurColour = allowBlur ? mainColour.forBlur() : mainColour;
 		if (i == noteRowIndexStart || output->type == OutputType::KIT) {
@@ -2894,7 +3038,16 @@ void InstrumentClip::writeDataToFile(Serializer& writer, Song* song) {
 	Clip::writeDataToFile(writer, song);
 
 	// Community Firmware parameters (always write them after the official ones, just before closing the parent tag)
-	writer.writeAttribute("keyboardLayout", keyboardState.currentLayout);
+	// Fix #9 (review 9.1): stock firmware knows layouts 0-6 and indexes its layout table with this number unchecked,
+	// so a song saved on the Harmonic layout (7) crashed stock as soon as that clip's keyboard opened. Write a layout
+	// stock knows, and Harmonic in an attribute of its own, which stock skips and this firmware reads back after it.
+	if (keyboardState.currentLayout == KeyboardLayoutType::KeyboardLayoutTypeHarmonic) {
+		writer.writeAttribute("keyboardLayout", KeyboardLayoutType::KeyboardLayoutTypeIsomorphic);
+		writer.writeAttribute("rudementKeyboardLayout", keyboardState.currentLayout);
+	}
+	else {
+		writer.writeAttribute("keyboardLayout", keyboardState.currentLayout);
+	}
 	writer.writeAttribute("keyboardRowInterval", keyboardState.isomorphic.rowInterval);
 	writer.writeAttribute("drumsScrollOffset", keyboardState.drums.scroll_offset);
 	writer.writeAttribute("drumsZoomLevel", keyboardState.drums.zoom_level);
@@ -3158,8 +3311,15 @@ someError:
 			yScroll = reader.readTagOrAttributeValueInt();
 		}
 
-		else if (!strcmp(tagName, "keyboardLayout")) {
-			keyboardState.currentLayout = (KeyboardLayoutType)reader.readTagOrAttributeValueInt();
+		else if (!strcmp(tagName, "keyboardLayout") || !strcmp(tagName, "rudementKeyboardLayout")) {
+			// Fix #9: range-checked - the keyboard screen indexes its layout table with this. An unknown number
+			// (a file from a newer or different firmware) opens on the default layout instead of reading past the
+			// table. Songs saved by earlier Rudement builds with keyboardLayout="7" still open on Harmonic.
+			const int32_t layout = reader.readTagOrAttributeValueInt();
+			keyboardState.currentLayout =
+			    (layout >= 0 && layout < KeyboardLayoutType::KeyboardLayoutTypeMaxElement)
+			        ? static_cast<KeyboardLayoutType>(layout)
+			        : FlashStorage::defaultKeyboardLayout;
 		}
 
 		else if (!strcmp(tagName, "yScrollKeyboard")) {
@@ -4304,6 +4464,7 @@ void InstrumentClip::shiftOnlyOneNoteRowHorizontally(ModelStackWithNoteRow* mode
 			noteRow->paramManager.setPlayPos(getLivePos(), modelStackWithThreeMainThings,
 			                                 modelStackWithThreeMainThings->isCurrentlyPlayingReversed());
 		}
+		noteRow->knobParamsSetPlayPos(modelStack, getLivePos());
 	}
 }
 
@@ -5086,6 +5247,7 @@ ramError:
 			NoteRow* newNoteRow = newInstrumentClip->noteRows.getElement(i);
 
 			newNoteRow->colourOffset = oldNoteRow->colourOffset;
+			newNoteRow->colourFine = oldNoteRow->colourFine;
 		}
 	}
 
@@ -5160,7 +5322,24 @@ void InstrumentClip::getActiveModControllable(ModelStackWithTimelineCounter* mod
 	if (output->type == OutputType::KIT && useDrumRow) {
 		Kit* kit = (Kit*)output;
 
-		if (!kit->selectedDrum || kit->selectedDrum->type != DrumType::SOUND) {
+		// MIDI Row Knobs: a MIDI row with knob CCs set takes the gold knobs, in the clip view only.
+		if (kit->selectedDrum && kit->selectedDrum->type == DrumType::MIDI
+		    && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::MidiRowKnobs)
+		    && (getRootUI() == &instrumentClipView || getRootUI() == &automationView)
+		    && static_cast<MIDIDrum*>(kit->selectedDrum)->hasGoldKnobs()) {
+			int32_t noteRowIndex;
+			NoteRow* noteRow = getNoteRowForDrum(kit->selectedDrum, &noteRowIndex);
+			if (!noteRow) {
+				goto returnNull;
+			}
+			static_cast<MIDIDrum*>(kit->selectedDrum)->broadcastToKit = false;
+			// The knob automation's own ParamManager - recording, clearing and playback all go through it.
+			ParamManager* knobParams = noteRow->getOrCreateKnobParams();
+			modelStack->addNoteRow(noteRowIndex, noteRow)
+			    ->addOtherTwoThings(kit->selectedDrum->toModControllable(),
+			                        knobParams ? knobParams : &noteRow->paramManager);
+		}
+		else if (!kit->selectedDrum || kit->selectedDrum->type != DrumType::SOUND) {
 returnNull:
 			modelStack->setTimelineCounter(nullptr);
 			modelStack->addOtherTwoThingsButNoNoteRow(nullptr, nullptr);
@@ -5179,9 +5358,46 @@ returnNull:
 		}
 	}
 
+	// MIDI Row Knobs with AFFECT ENTIRE: on a kit of MIDI rows only (no sound rows - so the kit's own audio knobs
+	// have nothing to act on), the gold knobs turn the same knob on every MIDI row at once.
+	else if (MIDIDrum* reference = midiRowKnobsAffectEntireRow(useDrumRow)) {
+		int32_t noteRowIndex;
+		NoteRow* noteRow = getNoteRowForDrum(reference, &noteRowIndex);
+		reference->broadcastToKit = true;
+		modelStack->addNoteRow(noteRowIndex, noteRow)->addOtherTwoThings(reference->toModControllable(),
+		                                                                 &noteRow->paramManager);
+	}
+
 	else {
 		Clip::getActiveModControllable(modelStack);
 	}
+}
+
+MIDIDrum* InstrumentClip::midiRowKnobsAffectEntireRow(bool useDrumRow) {
+	if (useDrumRow || output->type != OutputType::KIT || !affectEntire
+	    || !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::MidiRowKnobs) || getRootUI() != &instrumentClipView) {
+		return nullptr;
+	}
+	Kit* kit = (Kit*)output;
+	MIDIDrum* first = nullptr;
+	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
+		Drum* drum = noteRows.getElement(i)->drum;
+		if (drum == nullptr) {
+			continue;
+		}
+		if (drum->type == DrumType::SOUND) {
+			return nullptr; // a kit with sound rows keeps its stock AFFECT ENTIRE knobs
+		}
+		if (drum->type == DrumType::MIDI && first == nullptr && static_cast<MIDIDrum*>(drum)->hasGoldKnobs()) {
+			first = static_cast<MIDIDrum*>(drum);
+		}
+	}
+	// Names and values come from the selected row if it is a MIDI row with knobs, else the first such row.
+	if (kit->selectedDrum && kit->selectedDrum->type == DrumType::MIDI
+	    && static_cast<MIDIDrum*>(kit->selectedDrum)->hasGoldKnobs() && getNoteRowForDrum(kit->selectedDrum)) {
+		return static_cast<MIDIDrum*>(kit->selectedDrum);
+	}
+	return first;
 }
 
 void InstrumentClip::expectEvent() {

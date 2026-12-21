@@ -90,6 +90,7 @@ enum RuntimeFeatureSettingType : uint32_t {
 	KitSplit,
 	FourBandEq,
 	EnablePlaitsEngine,
+	EnableElixirDrums,
 	EnableCloudsFX,
 	EnableGristleizer,
 	EnableSear,
@@ -98,8 +99,6 @@ enum RuntimeFeatureSettingType : uint32_t {
 	GridColumnReorder,
 	ChordBrush,
 	RetrospectiveCapture,
-	EnableAuxSends,
-	AuxSelectPulse,
 	TempHold,
 	TempHoldTails,
 	MidiFx,
@@ -113,8 +112,21 @@ enum RuntimeFeatureSettingType : uint32_t {
 	MidiFollowGridLock,
 	ReverbFilterHz,
 	Groove,
+	KitRepeat,
+	ElixirAeFree,
+	KnobLayer,
+	MidiRowKnobs,
+	SongTails,
+	HarmonicLayout,
+	ChordNames,
+	TrackEdit,
+	AlteredNoteShading,
+	KitRowSolo,
 	MaxElement // Keep as boundary
 };
+
+/// Song change tails: how long the old song rings out after a song change (Off = stock cut)
+enum class RuntimeFeatureStateSongTails : uint32_t { Off = 0, Sec2 = 1, Sec4 = 2, Sec8 = 3 };
 
 /// Definition for selectable options
 struct RuntimeFeatureSettingOption {

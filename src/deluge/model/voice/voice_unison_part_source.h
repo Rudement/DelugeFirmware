@@ -29,13 +29,17 @@ class VoiceSample;
 class LivePitchShifter;
 class DxVoice;
 class PlaitsVoice;
+namespace deluge::dsp::elixir {
+class Voice;
+}
 
 class VoiceUnisonPartSource {
 public:
 	VoiceUnisonPartSource() = default;
 	~VoiceUnisonPartSource();
 	bool noteOn(Voice* voice, Source* source, VoiceSamplePlaybackGuide* voiceSource, uint32_t samplesLate,
-	            uint32_t oscPhase, bool resetEverything, SynthMode synthMode, uint8_t velocity);
+	            uint32_t oscPhase, bool resetEverything, SynthMode synthMode, uint8_t velocity,
+	            const int32_t* elixirKnobs = nullptr);
 	void unassign(bool deletingSong);
 	bool getPitchAndSpeedParams(Source* source, VoiceSamplePlaybackGuide* voiceSource, uint32_t* phaseIncrement,
 	                            uint32_t* timeStretchRatio, uint32_t* noteLengthInSamples);
@@ -50,4 +54,5 @@ public:
 	LivePitchShifter* livePitchShifter = nullptr;
 	gsl::owner<DxVoice*> dxVoice = nullptr;
 	PlaitsVoice* plaitsVoice = nullptr;
+	deluge::dsp::elixir::Voice* elixirVoice = nullptr;
 };

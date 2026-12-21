@@ -18,6 +18,7 @@
 #include "io/midi/midi_engine.h"
 #include "definitions_cxx.hpp"
 #include "gui/l10n/l10n.h"
+#include "gui/menu_item/elixir/elixir.h"
 #include "gui/ui/sound_editor.h"
 #include "hid/display/display.h"
 #include "hid/display/visualizer.h"
@@ -31,6 +32,7 @@
 #include "io/midi/midi_queue.h"
 #include "io/midi/sysex.h"
 #include "mem_functions.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
 #include "playback/mode/playback_mode.h"
 #include "processing/engines/audio_engine.h"
@@ -841,6 +843,11 @@ void MidiEngine::midiSysexReceived(MIDICable& cable, uint8_t* data, int32_t len)
 	else {
 		if (data[1] != 0x7D)
 			return;
+		// F0 7D 44 ... is the MIDI Echo message other Rudement builds send out on DIN, never a command for this one. If it
+		// comes in it would otherwise be read as a Chroma ChordApply and switch every outgoing USB SysEx to the 7D form,
+		// so the E16 stops recognising knob names / relay / Elixir pages (review 12.3)
+		if (data[2] == 0x44)
+			return;
 		developerSysexCodeReceived = true;
 	}
 	// The payload includes the msgID and the ending 0F0
@@ -873,6 +880,21 @@ void MidiEngine::midiSysexReceived(MIDICable& cable, uint8_t* data, int32_t len)
 		// thread, then re-broadcasts 0x43 to the handshaked host (the bridge arms that via its periodic HID ping).
 		if (payloadLength >= 3) {
 			HIDSysex::receiveChordApply(payloadStart[1], payloadStart[2]);
+		}
+		break;
+
+	case SysEx::SysexCommands::KnobNames: // Knob Layer: F0 00 21 7B 01 4B 00 F7 asks for the knob names
+		if (payloadLength >= 2 && payloadStart[1] == 0x00) {
+			playbackHandler.knobLayerNamesRequested(cable);
+		}
+		else if (payloadLength >= 2 && payloadStart[1] == 0x03) { // the E16 asks for the machine relay
+			// Optional channel mask after 03: three 7-bit bytes (channels 0-6, 7-13, 14-15); none = all channels.
+			uint16_t mask = 0xFFFF;
+			if (payloadLength >= 6) {
+				mask = static_cast<uint16_t>((payloadStart[2] & 0x7F) | (payloadStart[3] & 0x7F) << 7
+				                             | (payloadStart[4] & 0x03) << 14);
+			}
+			machine_relay::requested(cable, mask);
 		}
 		break;
 
@@ -1010,6 +1032,21 @@ void MidiEngine::checkIncomingUsbMidi() {
 bool lastWasNoteOn = false;
 #endif
 
+namespace {
+/// The CCs PlaybackHandler::midiCCReceived keeps for the Knob Layer (CC 1-16) and the E16 Elixir scene (CC 20-83)
+/// on channel 16 while the Knob Layer switch is on. Those "go nowhere else", so they must not go out on MIDI Thru
+/// either: the handler returns early, before anything that would clear the thru flag. Same test it uses.
+bool knobLayerTakesCC(MIDICable& cable, uint8_t channel, uint8_t ccNumber) {
+	namespace elixir_cc = deluge::gui::menu_item::elixir;
+	if (channel != 15 || !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::KnobLayer)
+	    || cable.ports[MIDI_DIRECTION_INPUT_TO_DELUGE].isChannelPartOfAnMPEZone(channel)) {
+		return false;
+	}
+	return (ccNumber >= 1 && ccNumber <= 16)
+	       || (ccNumber >= elixir_cc::kCcFirst && ccNumber < elixir_cc::kCcFirst + elixir_cc::kNumCcs);
+}
+} // namespace
+
 void MidiEngine::midiMessageReceived(MIDICable& cable, uint8_t statusType, uint8_t channel, uint8_t data1,
                                      uint8_t data2, uint32_t* timer) {
 
@@ -1106,6 +1143,9 @@ void MidiEngine::midiMessageReceived(MIDICable& cable, uint8_t statusType, uint8
 					}
 
 					playbackHandler.midiCCReceived(cable, channel, data1, data2, &shouldDoMidiThruNow);
+					if (knobLayerTakesCC(cable, channel, data1)) {
+						shouldDoMidiThruNow = false;
+					}
 				}
 
 				// Channel mode
@@ -1136,6 +1176,10 @@ void MidiEngine::midiMessageReceived(MIDICable& cable, uint8_t statusType, uint8
 		}
 	}
 
+	if (originalStatusType == 0x0B) {
+		machine_relay::noteCC(cable, channel, data1, data2);
+	}
+
 	// Do MIDI-thru if that's on and we didn't decide not to, above. This will let clock messages through along with all
 	// other messages, rather than using our special clock-specific system
 	if (shouldDoMidiThruNow) {
@@ -1152,3 +1196,74 @@ void MidiEngine::midiMessageReceived(MIDICable& cable, uint8_t statusType, uint8
 		         kMIDIOutputFilterNoMPE, shouldSendUSB);
 	}
 }
+
+namespace machine_relay {
+namespace {
+MIDICable* relayCable = nullptr;
+ConnectedUSBMIDIDevice* relayDevice = nullptr;
+uint16_t relayChannels = 0xFFFF; // bit n = pass on CCs from MIDI channel n (0-15) // the USB device the E16 asked from, so none of its ports feed back
+constexpr int32_t kMaxPending = 24; // 7 + 3 x 24 + 1 = 80 bytes, about the size of a Knob Layer names message
+uint16_t pendingKey[kMaxPending]; // channel << 8 | CC
+uint8_t pendingValue[kMaxPending];
+int32_t numPending = 0;
+} // namespace
+
+void requested(MIDICable& cable, uint16_t channelMask) {
+	relayCable = &cable;
+	relayChannels = channelMask;
+	relayDevice = nullptr;
+	for (int32_t ip = 0; ip < USB_NUM_USBIP; ip++) {
+		for (int32_t d = 0; d < MAX_NUM_USB_MIDI_DEVICES; d++) {
+			for (MIDICableUSB* c : connectedUSBMIDIDevices[ip][d].cable) {
+				if (c == &cable) {
+					relayDevice = &connectedUSBMIDIDevices[ip][d];
+				}
+			}
+		}
+	}
+	numPending = 0;
+}
+
+void noteCC(MIDICable& from, uint8_t channel, uint8_t cc, uint8_t value) {
+	// What the machines send in on DIN or USB; never the E16's own CCs coming back to it.
+	if (relayCable == nullptr || &from == relayCable || !(relayChannels >> (channel & 0x0F) & 1)) {
+		return;
+	}
+	if (relayDevice != nullptr) {
+		for (MIDICableUSB* c : relayDevice->cable) {
+			if (c == &from) {
+				return;
+			}
+		}
+	}
+	const uint16_t key = static_cast<uint16_t>((channel & 0x0F) << 8 | (cc & 0x7F));
+	for (int32_t i = 0; i < numPending; i++) {
+		if (pendingKey[i] == key) {
+			pendingValue[i] = value & 0x7F;
+			return;
+		}
+	}
+	if (numPending == kMaxPending) {
+		flush();
+	}
+	pendingKey[numPending] = key;
+	pendingValue[numPending] = value & 0x7F;
+	numPending++;
+}
+
+void flush() {
+	if (relayCable == nullptr || numPending == 0) {
+		return;
+	}
+	uint8_t message[7 + 3 * kMaxPending + 1] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x4B, 0x02};
+	int32_t length = 7;
+	for (int32_t i = 0; i < numPending; i++) {
+		message[length++] = static_cast<uint8_t>(pendingKey[i] >> 8);
+		message[length++] = static_cast<uint8_t>(pendingKey[i] & 0x7F);
+		message[length++] = pendingValue[i];
+	}
+	message[length++] = 0xF7;
+	numPending = 0;
+	relayCable->sendSysex(message, length);
+}
+} // namespace machine_relay

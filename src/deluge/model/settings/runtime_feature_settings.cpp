@@ -67,6 +67,20 @@ static void SetupOnOffSetting(RuntimeFeatureSetting& setting, deluge::l10n::Stri
 	};
 }
 
+static void SetupSongTailsSetting(RuntimeFeatureSetting& setting, deluge::l10n::String displayName,
+                                  std::string_view xmlName, RuntimeFeatureStateSongTails def) {
+	setting.displayName = displayName;
+	setting.xmlName = xmlName;
+	setting.value = static_cast<uint32_t>(def);
+
+	setting.options = {
+	    {.displayName = "Off", .value = static_cast<uint32_t>(RuntimeFeatureStateSongTails::Off)},
+	    {.displayName = display->haveOLED() ? "2 sec" : "2S", .value = static_cast<uint32_t>(RuntimeFeatureStateSongTails::Sec2)},
+	    {.displayName = display->haveOLED() ? "4 sec" : "4S", .value = static_cast<uint32_t>(RuntimeFeatureStateSongTails::Sec4)},
+	    {.displayName = display->haveOLED() ? "8 sec" : "8S", .value = static_cast<uint32_t>(RuntimeFeatureStateSongTails::Sec8)},
+	};
+}
+
 static void SetupSyncScalingActionSetting(RuntimeFeatureSetting& setting, deluge::l10n::String displayName,
                                           std::string_view xmlName, RuntimeFeatureStateSyncScalingAction def) {
 	setting.displayName = displayName;
@@ -206,10 +220,11 @@ void RuntimeFeatureSettings::init() {
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ChordBrush], STRING_FOR_COMMUNITY_FEATURE_CHORD_BRUSH,
 	                  "chordBrush", RuntimeFeatureStateToggle::Off);
 
-	// KeyboardNotePreview — light up played notes on the keyboard grid (incl. during playback)
+	// KeyboardNotePreview — light up played notes on the keyboard grid (incl. during playback). Ships Off (fix #25):
+	// stock's keyboard grid doesn't show the clip's own notes, so this is an opt-in, in Rudement upgrades.
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::KeyboardNotePreview],
 	                  STRING_FOR_COMMUNITY_FEATURE_KEYBOARD_NOTE_PREVIEW, "keyboardNotePreview",
-	                  RuntimeFeatureStateToggle::On);
+	                  RuntimeFeatureStateToggle::Off);
 
 	// RetrospectiveCapture — background-buffer notes played in a keyboard layout (even when not
 	// recording); SHIFT+RECORD dumps them into the clip. "Never lose a noodled idea."
@@ -272,6 +287,12 @@ void RuntimeFeatureSettings::init() {
 	                  "fourBandEq", RuntimeFeatureStateToggle::On);
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::EnablePlaitsEngine], STRING_FOR_COMMUNITY_FEATURE_PLAITS,
 	                  "enablePlaitsEngine", RuntimeFeatureStateToggle::On);
+	// Elixir Drums -- the LXR-02 drum voices as an OSC 1 type for kit rows and synths. Off only hides
+	// the type from the list: a song that already uses it still loads and plays the same. Unlike the
+	// additions around it, On also changes a stock gesture (SHIFT + KIT opens the new-kit menu instead of
+	// making a sample kit at once), so it ships Off (fix #25).
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::EnableElixirDrums], STRING_FOR_COMMUNITY_FEATURE_ELIXIR,
+	                  "enableElixirDrums", RuntimeFeatureStateToggle::Off);
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::EnableCloudsFX], STRING_FOR_COMMUNITY_FEATURE_CLOUDS,
 	                  "enableCloudsFX", RuntimeFeatureStateToggle::On);
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::EnableGristleizer], STRING_FOR_COMMUNITY_FEATURE_GRISTLEIZER,
@@ -289,17 +310,6 @@ void RuntimeFeatureSettings::init() {
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::GridColumnReorder],
 	                  STRING_FOR_COMMUNITY_FEATURE_GRID_COLUMN_REORDER, "gridColumnReorder",
 	                  RuntimeFeatureStateToggle::Off);
-	SetupOnOffSetting(settings[RuntimeFeatureSettingType::EnableAuxSends], STRING_FOR_COMMUNITY_FEATURE_AUX_SENDS,
-	                  "enableAuxSends", RuntimeFeatureStateToggle::Off); // withheld 2026-10-22: was On
-
-	// AuxSelectPulse -- makes the converter's chip-select pulse once per word instead of staying
-	// asserted while the stream runs. Off by default, and deliberately: the converter needs that
-	// edge to latch a sample, so with this off the sends are silent, but turning it on has so far
-	// destabilised the machine on the load page. Off is a working instrument that makes no sound;
-	// on is the thing being tested. Kept as a toggle so testing it costs a menu entry rather than
-	// a reflash.
-	SetupOnOffSetting(settings[RuntimeFeatureSettingType::AuxSelectPulse], STRING_FOR_COMMUNITY_FEATURE_AUX_PULSE,
-	                  "auxSelectPulse", RuntimeFeatureStateToggle::Off);
 
 	// TempHold -- hold SHIFT, change anything, and it all goes back when you let go. Off by default,
 	// and that is not timidity: SHIFT is held constantly for other reasons, so turning every held
@@ -318,8 +328,10 @@ void RuntimeFeatureSettings::init() {
 	// That switch was redundant: every effect is neutral at its default, each page has a Reset and
 	// the group has Reset all, so "off" for one sound is just "at default". What is left to switch is
 	// whether the feature is on the machine at all, and that belongs here with the other Rudement
-	// additions. On by default, like them. Off hides the menus; like every Gated feature it hides the
-	// door, not the room - a song that uses MIDI FX still plays the same.
+	// additions. On by default, like them. Off hides the menus AND bypasses every effect in them (Strum,
+	// Harmonize, Loop Remix and Groove included, whatever their own switches say), so a song plays as
+	// written; its values are kept and saved, and come back when this is On. See
+	// modulation::midi_fx::masterSwitchOn().
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::MidiFx], STRING_FOR_COMMUNITY_FEATURE_MIDI_FX, "midiFx",
 	                  RuntimeFeatureStateToggle::On);
 
@@ -388,6 +400,67 @@ void RuntimeFeatureSettings::init() {
 	// as written. A song saved with grooves keeps them and gets them back when this is turned On.
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::Groove], STRING_FOR_COMMUNITY_FEATURE_GROOVE, "groove",
 	                  RuntimeFeatureStateToggle::Off);
+
+	// KitRepeat -- on a sample kit row the stutter knob repeats the drum instead of stuttering (the LXR's roll,
+	// as Elixir rows always do: model/instrument/elixir_roll.h). Off: sample kit rows stutter, as stock. Elixir
+	// rows repeat and synths stutter either way. Ships Off (fix #25): it changes what a stock knob does.
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::KitRepeat], STRING_FOR_COMMUNITY_FEATURE_KIT_REPEAT,
+	                  "kitRepeat", RuntimeFeatureStateToggle::Off);
+
+	// ElixirAeFree -- on an Elixir kit with no Elixir row selected, the selection-dependent Elixir controls
+	// fall back to the clip's first Elixir row: with AFFECT ENTIRE on, the gold knobs drive every Elixir row;
+	// with it off, SELECT opens that row's menu instead of doing nothing. Off: a row must be selected, as before.
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ElixirAeFree], STRING_FOR_COMMUNITY_FEATURE_ELIXIR_AE_FREE,
+	                  "elixirAeFree", RuntimeFeatureStateToggle::Off);
+
+	// KnobLayer -- CC 1-16 on MIDI channel 16, sent as relative turns, become sixteen knobs that follow what you are doing: with a menu
+	// open they edit that menu's settings in order; otherwise they are the sixteen gold-knob positions (eight
+	// pages, top and bottom) of whatever the gold knobs would control. Off: those CCs are ordinary MIDI.
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::KnobLayer], STRING_FOR_COMMUNITY_FEATURE_KNOB_LAYER,
+	                  "knobLayer", RuntimeFeatureStateToggle::Off);
+
+	// MidiRowKnobs -- the gold knobs on a selected MIDI kit row send that row's CCs (set per row in the kit file:
+	// knobCC / knobCh / knobName), eight pages of two. A MIDI row with no CCs set behaves as stock either way,
+	// so this ships On. Off: the gold knobs do nothing on MIDI rows, as stock.
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::MidiRowKnobs], STRING_FOR_COMMUNITY_FEATURE_MIDI_ROW_KNOBS,
+	                  "midiRowKnobs", RuntimeFeatureStateToggle::On);
+
+	// SongTails -- when a song change happens while playing, the old song is not cut dead: its notes get a
+	// note-off and go into their release, and its delays and other effects keep ringing for the chosen time,
+	// mixed in ahead of the new song's master effects, then fade out and the old song is deleted. Off: the old
+	// song is cut at the change, as stock.
+	SetupSongTailsSetting(settings[RuntimeFeatureSettingType::SongTails], STRING_FOR_COMMUNITY_FEATURE_SONG_TAILS,
+	                      "songTails", RuntimeFeatureStateSongTails::Off);
+
+	// HarmonicLayout -- the Harmonic keyboard layout (chord palette + iso) in the layout list. Off: the list is
+	// stock's and Harmonic is skipped, as stock skips Norns with its switch off. A clip saved on Harmonic opens on
+	// the first layout (Isomorphic) instead, as stock does for a Norns clip (KeyboardScreen::selectLayout(0)).
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::HarmonicLayout],
+	                  STRING_FOR_COMMUNITY_FEATURE_HARMONIC_LAYOUT, "harmonicLayout", RuntimeFeatureStateToggle::Off);
+
+	// ChordNames -- the Chroma keyboard extras outside the Harmonic layout: chord names for 2+ held notes, the
+	// iso chord popup, chord-memory recall lighting its shape and naming it, Chord Library's next-chord pulses,
+	// forced scale mode and key spelling, and the Chroma SysEx to a host. Off: all of that is stock.
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ChordNames], STRING_FOR_COMMUNITY_FEATURE_CHORD_NAMES,
+	                  "chordNames", RuntimeFeatureStateToggle::Off);
+
+	// TrackEdit -- SHIFT + AFFECT ENTIRE in Song view enters Track Edit (one edit reaches every clip on a track).
+	// Ships On. Off: SHIFT + AFFECT ENTIRE flips Affect Entire, as stock. If the mode is already on when the
+	// switch goes Off, SHIFT + AFFECT ENTIRE still takes it out, so it can never get stuck on (fix #30).
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::TrackEdit], STRING_FOR_COMMUNITY_FEATURE_TRACK_EDIT,
+	                  "trackEdit", RuntimeFeatureStateToggle::On);
+
+	// AlteredNoteShading -- in clip view, notes whose probability or iterance has been changed show yellow on
+	// the grid, as they do in the Note Editor. Ships On. Off: they show yellow only inside the Note Editor, as
+	// stock (fix #30).
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::AlteredNoteShading], STRING_FOR_COMMUNITY_FEATURE_ALTERED_NOTES,
+	                  "alteredNotes", RuntimeFeatureStateToggle::On);
+
+	// KitRowSolo -- in a kit, hold the horizontal (<>) encoder pressed and press a row's mute pad to solo that row
+	// (clip view and automation view). Ships On. Off: that press mutes/unmutes the row, as stock. A row still
+	// soloing when the switch goes Off is un-soloed by a plain mute press, as always (fix #30).
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::KitRowSolo], STRING_FOR_COMMUNITY_FEATURE_KIT_ROW_SOLO,
+	                  "kitRowSolo", RuntimeFeatureStateToggle::On);
 }
 
 void RuntimeFeatureSettings::factoryReset(bool showPopup) {
@@ -478,12 +551,6 @@ void RuntimeFeatureSettings::readSettingsFromFile() {
 	}
 	smDeserializer.closeWriter();
 
-	// AUX Sends and AUX Select are withheld (hidden switch, code kept in the tree). A card that ran an
-	// earlier build has enableAuxSends="1" saved in CommunityFeatures.XML, and with the switch hidden there
-	// would be no way to turn it back off, so whatever the file says, both stay Off. To bring the feature
-	// back, delete these two lines and un-hide the switches in gui/menu_item/runtime_feature/settings.cpp.
-	settings[RuntimeFeatureSettingType::EnableAuxSends].value = RuntimeFeatureStateToggle::Off;
-	settings[RuntimeFeatureSettingType::AuxSelectPulse].value = RuntimeFeatureStateToggle::Off;
 	// Hold to Loop is withheld the same way (hidden switch, code kept). A card that had Hold Loop Pad On stays Off.
 	settings[RuntimeFeatureSettingType::HoldLoopPad].value = RuntimeFeatureStateToggle::Off;
 }

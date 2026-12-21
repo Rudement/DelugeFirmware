@@ -28,7 +28,6 @@
 #include "io/midi/midi_transpose.h"
 #include "model/scale/preset_scales.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/engines/cv_audio_stream.h"
 #include "processing/engines/cv_engine.h"
 #include "processing/engines/usb_audio_stream.h"
 #include "processing/metronome/metronome.h"
@@ -219,7 +218,7 @@ enum Entries {
 190: GlobalMIDICommand::SHIFT channel + 1
 191: GlobalMIDICommand::SHIFT noteCode + 1
 192-195: GlobalMIDICommand::SHIFT product / vendor ids
-198: CV stereo split -- 0 unwritten/default-on, 1 off, 2 on
+198: retired (was AUX Sends CV stereo split), written 0
 199: GlobalMIDICommand::DICE channel + 1
 200: GlobalMIDICommand::DICE noteCode + 1
 201-204: GlobalMIDICommand::DICE product / vendor ids
@@ -237,6 +236,10 @@ enum Entries {
 225: usbAudioCompensationMs
 226: retired (Out Level on its first scale, where 40 clipped); written 0
 227: usbAudioOutLevel + 1 (0 = never written), on the scale where 40 is unity
+230: USB Audio switch -- 2 on, anything else (incl. 0 unwritten) off. Read at power-on, before USB starts; listed
+     here with the other USB audio bytes
+228: retired (was a global Clock Out Offset; the offset is now saved with each song) - don't reuse
+229: MIDI clock Out When Synced -- 1 off, anything else (incl. 0 unwritten, as from stock) on; written as 2 = on
 */
 
 uint8_t defaultScale;
@@ -287,6 +290,7 @@ uint8_t usbAudioReturnPair;
 uint8_t usbAudioReturnLevel;
 uint8_t usbAudioCompensationMs;
 uint8_t usbAudioOutLevel;
+bool usbAudioEnabled;
 int32_t holdTime;
 
 uint8_t defaultSwingInterval;
@@ -330,6 +334,7 @@ void resetSettings() {
 	playbackHandler.midiOutClockEnabled = true;
 	playbackHandler.midiInClockEnabled = true;
 	playbackHandler.tempoMagnitudeMatchingEnabled = false;
+	playbackHandler.midiOutClockWhenSynced = true; // stock: clock out keeps going while following
 
 	PadLEDs::flashCursor = FLASH_CURSOR_SLOW;
 
@@ -403,7 +408,8 @@ void resetSettings() {
 
 	screensaverMode = kDefaultScreensaverMode;
 	screensaverTimeoutMinutes = kDefaultScreensaverTimeoutMinutes;
-	usbAudioReturnPair = 1;
+	usbAudioReturnPair = 0; // fix #21: nothing from the computer joins the mix until asked for
+	usbAudioEnabled = false;
 	usbAudioReturnLevel = deluge::processing::engines::USBAudioStream::kReturnLevelDefault;
 	usbAudioCompensationMs = 0;
 	usbAudioOutLevel = deluge::processing::engines::USBAudioStream::kOutLevelDefault;
@@ -421,8 +427,6 @@ void resetSettings() {
 	defaultThresholdRecordingMode = ThresholdRecordingMode::OFF;
 
 	defaultUseSharps = true;
-
-	cvSetStereoSplit(true);
 }
 
 void factoryReset(bool showPopup) {
@@ -579,10 +583,11 @@ void readSettings() {
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::MORPH_CAPTURE)].noteOrCC = buffer[212] - 1;
 	MIDIDeviceManager::readDeviceReferenceFromFlash(GlobalMIDICommand::MORPH_CAPTURE, &buffer[213]);
 
-	// Hold-to-loop's footswitch. Never-saved bytes read as zero, i.e. unlearned.
-	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::LOOP_HOLD)].channelOrZone = buffer[217] - 1;
-	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::LOOP_HOLD)].noteOrCC = buffer[218] - 1;
-	MIDIDeviceManager::readDeviceReferenceFromFlash(GlobalMIDICommand::LOOP_HOLD, &buffer[219]);
+	// Hold-to-loop's footswitch (bytes 217-222). The command was withheld on 2026-10-25 and is no longer in the
+	// MIDI commands menu, but one learned by an earlier build was still read back here, still matched, and so
+	// swallowed that note or CC for good - invisible, and only a factory reset cleared it. It is not read any more:
+	// it stays unlearned, and the next settings save writes zeroes over the old bytes (fix #19, review 9.2).
+	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::LOOP_HOLD)].clear();
 	/* buffer[202]  \
 	   buffer[203]   device reference above occupies 4 bytes
 	   buffer[204] */
@@ -873,12 +878,6 @@ void readSettings() {
 		defaultUseLastClipType = buffer[177];
 	}
 
-	// Stereo split, global. Tri-state rather than a plain bool, because the default is now ON
-	// and a never-written slot reads as 0 -- a bool would force every existing Deluge to the
-	// wrong default. 0 means "never written, use the default", 1 is explicitly off, 2 is
-	// explicitly on.
-	cvSetStereoSplit(buffer[198] != 1);
-
 	if (buffer[178] >= kNumThresholdRecordingModes) {
 		defaultThresholdRecordingMode = ThresholdRecordingMode::OFF;
 	}
@@ -933,8 +932,10 @@ void readSettings() {
 
 	{
 		using deluge::processing::engines::USBAudioStream;
+		// Never written: none (fix #21). A unit that has saved settings keeps the pair it saved.
 		usbAudioReturnPair =
-		    (buffer[223] == 0 || buffer[223] > USBAudioStream::numReturnPairs() + 1) ? 1 : (uint8_t)(buffer[223] - 1);
+		    (buffer[223] == 0 || buffer[223] > USBAudioStream::numReturnPairs() + 1) ? 0 : (uint8_t)(buffer[223] - 1);
+		usbAudioEnabled = (buffer[230] == 2);
 		usbAudioReturnLevel = (buffer[224] == 0 || buffer[224] > USBAudioStream::kReturnLevelMax + 1)
 		                          ? (uint8_t)USBAudioStream::kReturnLevelDefault
 		                          : (uint8_t)(buffer[224] - 1);
@@ -949,6 +950,10 @@ void readSettings() {
 		USBAudioStream::setCompensationMs(usbAudioCompensationMs);
 		USBAudioStream::setOutLevel(usbAudioOutLevel);
 	}
+
+	// Out When Synced: written as 2 = On, 1 = Off. Anything else (0 from stock or older builds that never wrote it)
+	// reads as On, so a unit coming from stock keeps stock's clock relay; a unit that chose Off keeps Off (fix #25).
+	playbackHandler.midiOutClockWhenSynced = (buffer[229] != 1);
 }
 
 /// Sanity-check the pre-c1.3 MIDI-follow block (bytes 126-145) before migrating it. Same checks the deleted
@@ -1239,8 +1244,11 @@ void writeSettings() {
 	buffer[225] = usbAudioCompensationMs;
 	buffer[226] = 0;
 	buffer[227] = (uint8_t)(usbAudioOutLevel + 1);
+	buffer[230] = usbAudioEnabled ? 2 : 1;
+	buffer[228] = 0; // retired: Clock Out Offset is saved with the song now
+	buffer[229] = playbackHandler.midiOutClockWhenSynced ? 2 : 1;
 
-	buffer[198] = cvGetStereoSplit() ? 2 : 1;
+	buffer[198] = 0; // retired: AUX Sends (CV stereo split) removed
 
 	R_SFLASH_EraseSector(0x80000 - 0x1000, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, 1, SPIBSC_OUTPUT_ADDR_24);
 	R_SFLASH_ByteProgram(0x80000 - 0x1000, buffer.data(), 256, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, SPIBSC_1BIT,

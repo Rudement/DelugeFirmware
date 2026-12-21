@@ -23,6 +23,9 @@
 #include "mem_functions.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip.h"
+#include "model/clip/instrument_clip.h"
+#include "model/model_stack.h"
+#include "model/note/note_row.h"
 #include "model/instrument/kit.h"
 #include "model/song/song.h"
 #include "model/voice/voice.h"
@@ -188,4 +191,24 @@ void SoundDrum::drumWontBeRenderedForAWhile() {
 
 std::string SoundDrum::getDrumName() {
 	return drumName;
+}
+
+// Review 2.1: same as SoundInstrument::dispatchMidiFxFlushNoteOffs, for a kit sound row. The row in the
+// kit's active clip supplies the ParamManager; with no such clip or row there is nothing sequenced to
+// release.
+void SoundDrum::dispatchMidiFxFlushNoteOffs(ArpReturnInstruction& instruction) {
+	if (kit == nullptr || kit->getActiveClip() == nullptr || currentSong == nullptr
+	    || instruction.noteCodeOffPostArp[0] == ARP_NOTE_NONE) {
+		return;
+	}
+	InstrumentClip* clip = (InstrumentClip*)kit->getActiveClip();
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithNoteRow* modelStackWithNoteRow =
+	    clip->getNoteRowForDrum(setupModelStackWithSong(modelStackMemory, currentSong)->addTimelineCounter(clip), this);
+	NoteRow* noteRow = modelStackWithNoteRow->getNoteRowAllowNull();
+	if (noteRow == nullptr) {
+		return;
+	}
+	(void)dispatchArpNoteOffs(modelStackWithNoteRow->addOtherTwoThings(this, &noteRow->paramManager)->addSoundFlags(),
+	                          instruction);
 }

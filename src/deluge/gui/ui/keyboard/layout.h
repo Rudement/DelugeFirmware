@@ -114,14 +114,14 @@ protected:
 	}
 
 	inline RGB getNoteColour(uint8_t note) {
-		int8_t colourOffset = 0;
+		int32_t colourOffset = 0;
 
 		// Get colour offset for kit rows
 		if (getCurrentOutputType() == OutputType::KIT) {
 			if (note >= 0 && note < getCurrentInstrumentClip()->noteRows.getNumElements()) {
 				NoteRow* noteRow = getCurrentInstrumentClip()->noteRows.getElement(note);
 				if (noteRow) {
-					colourOffset = noteRow->getColourOffset(getCurrentInstrumentClip());
+					colourOffset = noteRow->getColourPacked(getCurrentInstrumentClip());
 				}
 			}
 		}

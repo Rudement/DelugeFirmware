@@ -33,6 +33,15 @@ public:
 	void beginSession(MenuItem* navigatedBackwardFrom) override;
 	void endSession() override;
 	bool hasItem(const MenuItem* item) override;
+	/// A group holds its items in its pages, not in `items`, so Submenu's "any child relevant"
+	/// test would always say no and the group could never be opened from another menu item.
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override;
+	/// Knob Layer: the group holds no settings of its own - the page that is showing does.
+	MenuItem* knobLayerItem(int32_t index) override {
+		return (current_menu_ != nullptr) ? current_menu_->knobLayerItem(index) : nullptr;
+	}
+	/// The page (menu) on screen, or nullptr before the group has been drawn.
+	[[nodiscard]] HorizontalMenu* currentMenu() const { return current_menu_; }
 
 protected:
 	void renderMenuItems(std::span<MenuItem*> items, const MenuItem* currentItem) override;

@@ -15,6 +15,7 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "model/drum/midi_drum.h"
 #include "gui/views/automation/editor_layout/mod_controllable.h"
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/view.h"
@@ -398,6 +399,16 @@ void AutomationEditorLayoutModControllable::renderAutomationEditorDisplay7SEG(Cl
 // get's the name of the Parameter being edited so it can be displayed on the screen
 void AutomationEditorLayoutModControllable::getAutomationParameterName(Clip* clip, OutputType outputType,
                                                                        StringBuf& parameterName) {
+	// MIDI Row Knobs: a knob lane is named after its knob.
+	if (!getOnArrangerView() && outputType == OutputType::KIT && clip->lastSelectedParamKind == params::Kind::MIDI) {
+		MIDIDrum* knobRow = MIDIDrum::automationViewRow(clip, automationView.getAffectEntire());
+		if (knobRow) {
+			char name[24];
+			knobRow->knobDisplayName(clip->lastSelectedParamID, name, sizeof(name));
+			parameterName.append(name);
+			return;
+		}
+	}
 	if (getOnArrangerView() || outputType != OutputType::MIDI_OUT) {
 		params::Kind lastSelectedParamKind = params::Kind::NONE;
 		int32_t lastSelectedParamID = params::kNoParamID;
@@ -1137,7 +1148,7 @@ int32_t AutomationEditorLayoutModControllable::calculateAutomationKnobPosForPadP
 	}
 
 	// for Midi Clips, maxKnobPos = 127
-	if (outputType == OutputType::MIDI_OUT && newKnobPos == kMaxKnobPos) {
+	if ((outputType == OutputType::MIDI_OUT || kind == params::Kind::MIDI) && newKnobPos == kMaxKnobPos) {
 		newKnobPos -= 1; // 128 - 1 = 127
 	}
 

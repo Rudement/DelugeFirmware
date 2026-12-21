@@ -8,11 +8,15 @@ features. Almost every addition has its own On/Off switch under
 ## What's in it
 
 - **Sound:** Bouls (Mutable Instruments Plaits oscillator), Wisps (Mutable Instruments Clouds texture effect),
-  Four-Band EQ, Delay & Reverb Filters, Sear, Gristleator
-- **Song and grid:** Grid Column Reorder, Track Edit, Altered-Note Shading
+  Four-Band EQ, Delay & Reverb Filters, Sear, Gristleator, new oscillator shapes (including CZ saw-pulse and
+  CZ resonant), LFO shapes and envelope Shape / Repeat
+- **Drums:** Elixir Drums (the Erica Synths LXR-02 drum voices) with Elixir FX, Kit Repeat
+- **Song and grid:** Grid Column Reorder, Track Edit, Altered-Note Shading, Fine Hue and row names
 - **Instruments and kits:** Kit Split, kit row solo, Chroma
-- **MIDI and sequencing:** MIDI FX (MIDI Delay, Strum, Spread, Spice & Dice, Stochastic, Harmonize, Generate), Groove
-- **Live performance:** Temp Hold, Morph, Loop Remix, Scene Capture, MIDI Follow Grid Hold-to-Lock
+- **MIDI and sequencing:** MIDI FX (MIDI Delay, Strum, Spread, Spice & Dice, Stochastic, Harmonize, Generate), Groove,
+  MIDI Row Knobs, Knob Layer (gold-knob control from any CC controller), MIDI Clock Out offset, Stop Sweep
+  (MIDI notes still on are released when playback stops)
+- **Live performance:** Temp Hold, Morph, Loop Remix, Scene Capture, MIDI Follow Grid Hold-to-Lock, Song Change Tails
 - **System:** OLED Visualizer, USB Audio (8 out / 4 in), SETTINGS > CPU load page
 
 The full operating manual is in [`manuals/`](manuals/) and attached to each release.
@@ -45,6 +49,15 @@ If you enjoy this firmware, you can support its development on [Patreon](https:/
 - **sticknobills**: USB Audio, adapted for this firmware ([original](https://github.com/sticknobills/DelugeFirmware))
 - **Bruce Zawadzki (Tone Coder / bzawad)**: OLED Visualizer, adapted for this firmware
 - **Commander Cody**: Chroma, adapted from his unofficial Chroma firmware
+- **Matthias Puech**: the Parasites firmware for Clouds (Oliverb and Resonestor), used in Wisps
+- **thisisbribery** ([BRIBELUGE](https://github.com/thisisbribery/deluge-bribes-v1)): the SHIFT + KIT kit menu and the
+  drum-synth gold-knob layout Elixir follows
+- **Erica Synths**: the LXR-02 firmware, GPL-3.0 with Erica Synths' additional terms
+  (see `src/deluge/dsp/elixir/NOTICE-LXR.md`): Elixir's voices, Elixir FX, LFO shapes and phase, envelope curve and
+  clap repeat
+
+Ideas (no code) from other instruments are listed in the Credits chapter of the manual. All product names belong to
+their owners; this firmware is not made, approved or endorsed by any of them.
 
 ## Licence
 

@@ -29,9 +29,9 @@ class ArpReturnInstruction;
 ///
 /// The call sites this was factored out of did not agree: renderOutput used to set the status before
 /// switching the note on (upstream now sets it after, as sendNote does), and doTickForwardForArp never
-/// sets it at all. That disagreement is preserved here rather than normalised, because noteOnPostArp
-/// reads the status of *other* notes while choosing an MPE member channel, so the ordering is
-/// observable and changing it is a behavioural change that does not belong in a refactor.
+/// set it at all - which left the tick's note PENDING for the next render to send again (a doubled
+/// note-on per synced arp step). Rudement: doTickForwardForArp now uses AFTER_NOTE_ON too; NONE is kept
+/// for the CV glide path in sendNote.
 enum class ArpNoteStatusUpdate : uint8_t {
 	NONE,
 	BEFORE_NOTE_ON,

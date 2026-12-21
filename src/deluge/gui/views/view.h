@@ -164,6 +164,18 @@ public:
 	/// True when this gold knob is the song's MORPH SLOT selector, whose SHIFT + press belongs to the morph.
 	bool isMorphSlotKnob(uint8_t whichModEncoder);
 
+	/// Knob Layer: a relative turn (ccValue, + up / - down) on knob index 0-15 turns one gold-knob position -
+	/// page index / 2, the top knob for an even index and the bottom for an odd one - whichever page the mod
+	/// buttons are on.
+	void knobLayerCC(MIDICable& cable, int32_t index, int32_t ccNumber, int32_t ccValue);
+	/// Knob Layer feedback: that gold-knob position's value as 0-127, or -1 if it controls nothing.
+	int32_t knobLayerValue(int32_t index);
+	/// Knob Layer names: what that gold-knob position controls, as its display name (a stable pointer, so it also
+	/// tells when the knob's job changes), or nullptr if it controls nothing.
+	const char* knobLayerName(int32_t index);
+	/// Knob Layer names: the controller's title while the gold knobs are on it (the instrument, or SONG).
+	void knobLayerTitle(char* out, int32_t size);
+
 private:
 	void pretendModKnobsUntouchedForAWhile();
 	void instrumentBeenEdited();
@@ -182,6 +194,18 @@ private:
 	void modEncoderAction_existentParam(int32_t whichModEncoder, int32_t offset,
 	                                    ModelStackWithAutoParam* modelStackWithParam, bool noteTailsAllowedBefore);
 	ModelStackWithAutoParam* getModelStackWithParam(int32_t whichModEncoder, bool& noteTailsAllowedBefore);
+	/// AFFECT ENTIRE on a kit whose selected row is Elixir: the Elixir gold knobs turn every Elixir
+	/// row's setting. False if this knob isn't one of those (the kit's own knob goes ahead).
+	bool elixirAffectEntireKnob(int32_t whichModEncoder, int32_t offset);
+	/// The selected Elixir row's param for that knob, in `memory`, when elixirAffectEntireKnob() would take it.
+	ModelStackWithAutoParam* elixirAffectEntireIndicatorParam(int32_t whichModEncoder, char* memory);
+	/// Knob Layer polling: the param a gold knob controls, only read - no clone for arrangement recording, nothing
+	/// created (fix #18). autoParam may be NULL.
+	ModelStackWithAutoParam* knobLayerReadParam(int32_t whichModEncoder, char* memory);
+	/// The selected Elixir row's params, under AFFECT ENTIRE (whose changes redraw the knob lights).
+	bool isAffectEntireElixirRowParams(ParamManager* paramManager);
+	/// The mod button's display for the selected Elixir row under AFFECT ENTIRE. False if not that case.
+	bool elixirAffectEntireModButton(uint8_t whichButton, bool on);
 
 	// mod encoder button action
 	void modEncoderButtonAction_deleteAutomation(uint8_t whichModEncoder);

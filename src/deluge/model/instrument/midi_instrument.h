@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "io/midi/midi_out_ledger.h"
+
 #include "definitions_cxx.hpp"
 #include "model/instrument/non_audio_instrument.h"
 #include "util/containers.h"
@@ -42,6 +44,13 @@ public:
 	void ccReceivedFromInputMIDIChannel(int32_t cc, int32_t value, ModelStackWithTimelineCounter* modelStack) override;
 
 	void allNotesOff();
+
+	/// Rudement: send a note-off for every sequenced note this track still has on at its MIDI output, then
+	/// forget them. A note whose note-off went astray upstream (the arp, MIDI FX, Stochastic) would otherwise
+	/// be left hanging on the hardware. Called when the transport stops (onlyClip == nullptr: every clip)
+	/// and when a clip stops or is muted (only that clip's notes). Notes played live - from a controller or
+	/// the Deluge's own pads - are never touched, and notes already off send nothing.
+	void releaseHangingNotes(Clip const* onlyClip = nullptr);
 
 	bool setActiveClip(ModelStackWithTimelineCounter* modelStack, PgmChangeSend maySendMIDIPGMs) override;
 	bool writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOnly, Song* song) override;
@@ -87,6 +96,8 @@ public:
 	void modButtonAction(uint8_t whichModButton, bool on, ParamManagerForTimeline* paramManager) override;
 	ModelStackWithAutoParam* getParamFromModEncoder(int32_t whichModEncoder, ModelStackWithThreeMainThings* modelStack,
 	                                                bool allowCreation = true) override;
+	ModelStackWithAutoParam* getExistingParamFromModEncoder(int32_t whichModEncoder,
+	                                                        ModelStackWithThreeMainThings* modelStack) override;
 	uint8_t* getModKnobMode() override { return &modKnobMode; }
 
 	int32_t getKnobPosForNonExistentParam(int32_t whichModEncoder, ModelStackWithAutoParam* modelStack) override;
@@ -155,6 +166,9 @@ protected:
 	void monophonicExpressionEvent(int32_t newValue, int32_t expressionDimension) override;
 
 private:
+	// Rudement stop sweep, see io/midi/midi_out_ledger.h. Non-MPE, non-internal output only.
+	MidiOutLedger midiOutLedger_;
+
 	void sendMonophonicExpressionEvent(int32_t expressionDimension);
 	void combineMPEtoMono(int32_t value32, int32_t expressionDimension);
 	void outputAllMPEValuesOnMemberChannel(int16_t const* mpeValuesToUse, int32_t outputMemberChannel);

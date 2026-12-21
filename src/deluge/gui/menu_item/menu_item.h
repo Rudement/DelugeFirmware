@@ -92,6 +92,13 @@ public:
 	/// Child classes which override this should be careful to handle offsets larger than 1, as holding shift and
 	/// scrolling will increase them.
 	virtual void selectEncoderAction(int32_t offset) {}
+	/// Knob Layer feedback: this setting's current value across its range as 0-127, or -1 if it has no range.
+	/// Call readCurrentValue() first.
+	virtual int32_t knobLayerValue() { return -1; }
+	/// Knob Layer: if this setting has at most 128 values, the number of steps across its range (values - 1), and
+	/// the E16 knob's 0-127 position then picks the value directly, so a sweep goes through every value in order.
+	/// 0 = turn it relatively instead (big ranges, decimals).
+	virtual int32_t knobLayerSteps() { return 0; }
 	/// @brief Used by the sound editor to mark the current instrument as edited when the select encoder is scrolled.
 	///
 	/// @todo Menu items should probably do that work themselves, rather than bubbling it out to the SoundEditor.

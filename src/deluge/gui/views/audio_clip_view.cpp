@@ -20,6 +20,7 @@
 #include "deluge/model/settings/runtime_feature_settings.h"
 #include "extern.h"
 #include "gui/colour/colour.h"
+#include "gui/colour/hue_step.h"
 #include "gui/l10n/l10n.h"
 #include "gui/ui/sound_editor.h"
 #include "gui/ui/ui.h"
@@ -845,13 +846,15 @@ ActionResult AudioClipView::editClipLengthWithoutTimestretching(int32_t offset) 
 
 ActionResult AudioClipView::verticalEncoderAction(int32_t offset, bool inCardRoutine) {
 	stopShortcutOverview();
-	if (!currentUIMode && Buttons::isShiftButtonPressed() && !Buttons::isButtonPressed(deluge::hid::button::Y_ENC)) {
+	if (!currentUIMode && Buttons::isShiftButtonPressed()) {
 		if (inCardRoutine && !allowSomeUserActionsEvenWhenInCardRoutine) {
 			return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE; // Allow sometimes.
 		}
 
 		// Shift colour spectrum
-		getCurrentAudioClip()->colourOffset += offset;
+		// Shift + turn: stock steps. Shift + push-and-turn: the in-between colours.
+		deluge::gui::colour::stepHue(getCurrentAudioClip()->colourOffset, getCurrentAudioClip()->colourFine, offset,
+		                             Buttons::isButtonPressed(deluge::hid::button::Y_ENC));
 		uiNeedsRendering(this, 0xFFFFFFFF, 0);
 	}
 	return ActionResult::DEALT_WITH;

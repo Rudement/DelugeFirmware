@@ -18,6 +18,7 @@
 #pragma once
 
 #include "definitions_cxx.hpp"
+#include "dsp/elixir/elixir_fx.h"
 #include "dsp/stereo_sample.h"
 #include "model/global_effectable/global_effectable_for_clip.h"
 #include "model/instrument/instrument.h"
@@ -45,11 +46,27 @@ public:
 	Error readFromFile(Deserializer& reader, Song* song, Clip* clip, int32_t readAutomationUpToPos) override;
 	Drum* getFirstUnassignedDrum(InstrumentClip* clip);
 	~Kit() override;
+
+	/// Elixir Drums: the kit's LXR FX slot -- the LXR-02's FX bus. Rows with "LXR FX" on go through
+	/// it instead of straight into the kit; its output joins the kit ahead of the kit's own FX.
+	deluge::dsp::elixir::FxSettings lxrFx;
+	/// Brings the FX bus to lxrFx, creating it first if the type isn't Off. Call from the UI side
+	/// (menus, loading), never from rendering: the delay's memory is allocated here.
+	void applyLxrFx();
 	int32_t getDrumIndex(Drum* drum);
 	Drum* getDrumFromIndex(int32_t index);
 	Drum* getDrumFromIndexAllowNull(int32_t index);
 
 	Error loadAllAudioFiles(bool mayActuallyReadFiles) override;
+
+private:
+	/// Applies the Elixir rows' modulators aimed at the LXR FX (LFO / velocity on P1..P4), for the 64-sample
+	/// step starting at audio sample `clock`.
+	void modulateLxrFx(uint32_t clock);
+	deluge::dsp::elixir::FxBus* lxrFxBus_ = nullptr;
+	int32_t lxrFxTail_ = 0; ///< samples to keep running the bus with nothing sent to it (delay tails)
+
+public:
 	void cutAllSound() override;
 	void renderOutput(ModelStack* modelStack, std::span<StereoSample> buffer, int32_t* reverbBuffer,
 	                  int32_t reverbAmountAdjust, int32_t sideChainHitPending, bool shouldLimitDelayFeedback,

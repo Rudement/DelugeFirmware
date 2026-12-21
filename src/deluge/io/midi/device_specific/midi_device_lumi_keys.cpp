@@ -129,11 +129,11 @@ void MIDIDeviceLumiKeys::hookOnRecalculateColour() {
 
 		if (learnedToCurrentClip && applicableUIMode) {
 			uint32_t yPos = 0;
-			uint32_t offset = 0;
+			int32_t offset = 0;
 			NoteRow* noteRow = clip->getNoteRowOnScreen(yPos, currentSong);
 
 			if (noteRow) {
-				offset = noteRow->getColourOffset(clip);
+				offset = noteRow->getColourPacked(clip);
 			}
 
 			RGB rgb_main;

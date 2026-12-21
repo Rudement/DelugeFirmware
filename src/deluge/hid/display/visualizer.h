@@ -60,7 +60,9 @@ public:
 
 	/// Called when the UI changes, so a mode does not survive into a screen that should not have it.
 	static void reset();
-	/// Called when a song is loaded: drops any session-only mode override.
+	/// Drops the session-only mode override, the CV mode memory and SHIFT + LEVEL. Called when the
+	/// Visualizer is set to OFF in Community Features. Not called on song load: a hotkey mode
+	/// deliberately stays across songs (George's choice, fix #24).
 	static void resetSessionMode();
 
 	/// Called by OLED::drawPermanentPopupLookingText. Anything popup-shaped owns the screen for a
@@ -80,9 +82,11 @@ public:
 	/// Active, on a screen that can show it, and not timed out on silence.
 	static bool isDisplaying();
 
-	/// The mode in force: the session override if one is set, otherwise the saved setting.
+	/// The mode in force: OFF if the saved setting is OFF; otherwise the session override if one is
+	/// set, otherwise the saved setting.
 	static uint32_t getMode();
-	/// A session-only override, set by the SYNTH / KIT / MIDI / CV hotkeys. Not saved.
+	/// A session-only override, set by the SYNTH / KIT / MIDI / CV hotkeys. Not saved. Cleared when a
+	/// mode is picked in the Community Features menu, so the menu always wins.
 	static void setSessionMode(uint32_t mode);
 	static void clearSessionMode();
 	/// Which of the eight CV modes to come back to.

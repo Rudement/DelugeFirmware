@@ -27,6 +27,7 @@
 Includes   <System Includes> , "Project Includes"
 ***********************************************************************************************************************/
 #include "RZA1/usb/r_usb_basic/r_usb_basic_if.h"
+#include <string.h>
 
 /***********************************************************************************************************************
 Macro definitions
@@ -615,3 +616,43 @@ uint8_t* g_midi_string_table[] = {g_midi_string0, g_midi_string1, g_midi_string2
 /***********************************************************************************************************************
 Private global variables and functions
 ***********************************************************************************************************************/
+
+/* Fix #21: the USB Audio switch. The layout is picked once at power-on, before USB opens. With audio off, the
+ * AudioControl block is cut out and USB MIDI moves back to interface 0, which leaves exactly the stock MIDI-only
+ * configuration descriptor (checked byte for byte against stock on the host). Endpoint rows in g_usb_pstd_eptbl are
+ * matched by order, so the MIDI endpoints keep rows 0 and 1 and the audio rows are simply never used. */
+#define USB_AUDIO_AC_BLOCK_BYTES (9 + USB_AUDIO_AC_WTOTALLENGTH)
+#define MIDI_ONLY_CONFIG_LENGTH (9 + USB_MIDI_CD_WTOTALLENGTH)
+
+void usbDescriptorChooseLayout(uint8_t audio)
+{
+    static uint8_t chosen = 0;
+    uint8_t* const cfg  = g_midi_configuration;
+    uint8_t* const midi = &cfg[9 + USB_AUDIO_AC_BLOCK_BYTES];
+
+    if (chosen)
+    {
+        return;
+    }
+    chosen = 1;
+
+    usbAudioInDescriptor = 1;
+    if (audio)
+    {
+        return;
+    }
+
+    /* Only if the descriptor is laid out as this code expects: AudioControl first, USB MIDI right after it. */
+    if (cfg[9 + 1] != USB_DT_INTERFACE || cfg[9 + 2] != AUDIO_CONTROL_INTERFACE || midi[1] != USB_DT_INTERFACE
+        || midi[2] != MIDI_STREAMING_INTERFACE)
+    {
+        return;
+    }
+
+    memmove(&cfg[9], midi, USB_MIDI_CD_WTOTALLENGTH);
+    cfg[2]     = (uint8_t)(MIDI_ONLY_CONFIG_LENGTH % 256); /* wTotalLength */
+    cfg[3]     = (uint8_t)(MIDI_ONLY_CONFIG_LENGTH / 256);
+    cfg[4]     = 1;                                        /* bNumInterfaces */
+    cfg[9 + 2] = 0;                                        /* USB MIDI is interface 0, as on stock */
+    usbAudioInDescriptor = 0;
+}

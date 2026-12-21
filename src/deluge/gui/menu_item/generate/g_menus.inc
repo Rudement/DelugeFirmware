@@ -160,79 +160,103 @@ envelope::Segment env1AttackMenu{STRING_FOR_ATTACK, STRING_FOR_ENV_ATTACK_MENU_T
 envelope::Segment env1DecayMenu{STRING_FOR_DECAY, STRING_FOR_ENV_DECAY_MENU_TITLE, params::LOCAL_ENV_0_DECAY, 0};
 envelope::Segment env1SustainMenu{STRING_FOR_SUSTAIN, STRING_FOR_ENV_SUSTAIN_MENU_TITLE, params::LOCAL_ENV_0_SUSTAIN, 0};
 envelope::Segment env1ReleaseMenu{STRING_FOR_RELEASE, STRING_FOR_ENV_RELEASE_MENU_TITLE, params::LOCAL_ENV_0_RELEASE, 0};
-std::array<MenuItem*, 4> child11 = {
+envelope::Shape env1ShapeMenu{STRING_FOR_ENV_SHAPE, STRING_FOR_ENV_SHAPE_MENU_TITLE, 0};
+envelope::Repeat env1RepeatMenu{STRING_FOR_ENV_REPEAT, STRING_FOR_ENV_REPEAT_MENU_TITLE, 0};
+std::array<MenuItem*, 6> child11 = {
     &env1AttackMenu,
     &env1DecayMenu,
     &env1SustainMenu,
     &env1ReleaseMenu,
+    &env1ShapeMenu,
+    &env1RepeatMenu,
 };
 envelope::EnvelopeMenu env1Menu{STRING_FOR_ENVELOPE_MENU_TITLE, child11, 0};
 envelope::Segment env2AttackMenu{STRING_FOR_ATTACK, STRING_FOR_ENV_ATTACK_MENU_TITLE, params::LOCAL_ENV_0_ATTACK, 1};
 envelope::Segment env2DecayMenu{STRING_FOR_DECAY, STRING_FOR_ENV_DECAY_MENU_TITLE, params::LOCAL_ENV_0_DECAY, 1};
 envelope::Segment env2SustainMenu{STRING_FOR_SUSTAIN, STRING_FOR_ENV_SUSTAIN_MENU_TITLE, params::LOCAL_ENV_0_SUSTAIN, 1};
 envelope::Segment env2ReleaseMenu{STRING_FOR_RELEASE, STRING_FOR_ENV_RELEASE_MENU_TITLE, params::LOCAL_ENV_0_RELEASE, 1};
-std::array<MenuItem*, 4> child12 = {
+envelope::Shape env2ShapeMenu{STRING_FOR_ENV_SHAPE, STRING_FOR_ENV_SHAPE_MENU_TITLE, 1};
+envelope::Repeat env2RepeatMenu{STRING_FOR_ENV_REPEAT, STRING_FOR_ENV_REPEAT_MENU_TITLE, 1};
+std::array<MenuItem*, 6> child12 = {
     &env2AttackMenu,
     &env2DecayMenu,
     &env2SustainMenu,
     &env2ReleaseMenu,
+    &env2ShapeMenu,
+    &env2RepeatMenu,
 };
 envelope::EnvelopeMenu env2Menu{STRING_FOR_ENVELOPE_MENU_TITLE, child12, 1};
 envelope::Segment env3AttackMenu{STRING_FOR_ATTACK, STRING_FOR_ENV_ATTACK_MENU_TITLE, params::LOCAL_ENV_0_ATTACK, 2};
 envelope::Segment env3DecayMenu{STRING_FOR_DECAY, STRING_FOR_ENV_DECAY_MENU_TITLE, params::LOCAL_ENV_0_DECAY, 2};
 envelope::Segment env3SustainMenu{STRING_FOR_SUSTAIN, STRING_FOR_ENV_SUSTAIN_MENU_TITLE, params::LOCAL_ENV_0_SUSTAIN, 2};
 envelope::Segment env3ReleaseMenu{STRING_FOR_RELEASE, STRING_FOR_ENV_RELEASE_MENU_TITLE, params::LOCAL_ENV_0_RELEASE, 2};
-std::array<MenuItem*, 4> child13 = {
+envelope::Shape env3ShapeMenu{STRING_FOR_ENV_SHAPE, STRING_FOR_ENV_SHAPE_MENU_TITLE, 2};
+envelope::Repeat env3RepeatMenu{STRING_FOR_ENV_REPEAT, STRING_FOR_ENV_REPEAT_MENU_TITLE, 2};
+std::array<MenuItem*, 6> child13 = {
     &env3AttackMenu,
     &env3DecayMenu,
     &env3SustainMenu,
     &env3ReleaseMenu,
+    &env3ShapeMenu,
+    &env3RepeatMenu,
 };
 envelope::EnvelopeMenu env3Menu{STRING_FOR_ENVELOPE_MENU_TITLE, child13, 2};
 envelope::Segment env4AttackMenu{STRING_FOR_ATTACK, STRING_FOR_ENV_ATTACK_MENU_TITLE, params::LOCAL_ENV_0_ATTACK, 3};
 envelope::Segment env4DecayMenu{STRING_FOR_DECAY, STRING_FOR_ENV_DECAY_MENU_TITLE, params::LOCAL_ENV_0_DECAY, 3};
 envelope::Segment env4SustainMenu{STRING_FOR_SUSTAIN, STRING_FOR_ENV_SUSTAIN_MENU_TITLE, params::LOCAL_ENV_0_SUSTAIN, 3};
 envelope::Segment env4ReleaseMenu{STRING_FOR_RELEASE, STRING_FOR_ENV_RELEASE_MENU_TITLE, params::LOCAL_ENV_0_RELEASE, 3};
-std::array<MenuItem*, 4> child14 = {
+envelope::Shape env4ShapeMenu{STRING_FOR_ENV_SHAPE, STRING_FOR_ENV_SHAPE_MENU_TITLE, 3};
+envelope::Repeat env4RepeatMenu{STRING_FOR_ENV_REPEAT, STRING_FOR_ENV_REPEAT_MENU_TITLE, 3};
+std::array<MenuItem*, 6> child14 = {
     &env4AttackMenu,
     &env4DecayMenu,
     &env4SustainMenu,
     &env4ReleaseMenu,
+    &env4ShapeMenu,
+    &env4RepeatMenu,
 };
 envelope::EnvelopeMenu env4Menu{STRING_FOR_ENVELOPE_MENU_TITLE, child14, 3};
 lfo::Type lfo1TypeMenu{STRING_FOR_SHAPE, STRING_FOR_LFO_TYPE, LFO1_ID};
 lfo::Sync lfo1SyncMenu{STRING_FOR_SYNC, STRING_FOR_LFO_SYNC, LFO1_ID};
+lfo::Phase lfo1PhaseMenu{STRING_FOR_LFO_PHASE, STRING_FOR_LFO_PHASE_TITLE, LFO1_ID};
 patched_param::Integer lfo1RateMenu{STRING_FOR_RATE, STRING_FOR_LFO1_RATE, params::GLOBAL_LFO_FREQ_1};
-std::array<MenuItem*, 3> child15 = {
+std::array<MenuItem*, 4> child15 = {
     &lfo1TypeMenu,
     &lfo1SyncMenu,
+    &lfo1PhaseMenu,
     &lfo1RateMenu,
 };
 HorizontalMenu lfo1Menu{STRING_FOR_LFO1, child15};
 lfo::Type lfo2TypeMenu{STRING_FOR_SHAPE, STRING_FOR_LFO_TYPE, LFO2_ID};
 lfo::Sync lfo2SyncMenu{STRING_FOR_SYNC, STRING_FOR_LFO_SYNC, LFO2_ID};
+lfo::Phase lfo2PhaseMenu{STRING_FOR_LFO_PHASE, STRING_FOR_LFO_PHASE_TITLE, LFO2_ID};
 patched_param::Integer lfo2RateMenu{STRING_FOR_RATE, STRING_FOR_LFO2_RATE, params::LOCAL_LFO_LOCAL_FREQ_1};
-std::array<MenuItem*, 3> child16 = {
+std::array<MenuItem*, 4> child16 = {
     &lfo2TypeMenu,
     &lfo2SyncMenu,
+    &lfo2PhaseMenu,
     &lfo2RateMenu,
 };
 HorizontalMenu lfo2Menu{STRING_FOR_LFO2, child16};
 lfo::Type lfo3TypeMenu{STRING_FOR_SHAPE, STRING_FOR_LFO_TYPE, LFO3_ID};
 lfo::Sync lfo3SyncMenu{STRING_FOR_SYNC, STRING_FOR_LFO_SYNC, LFO3_ID};
+lfo::Phase lfo3PhaseMenu{STRING_FOR_LFO_PHASE, STRING_FOR_LFO_PHASE_TITLE, LFO3_ID};
 patched_param::Integer lfo3RateMenu{STRING_FOR_RATE, STRING_FOR_LFO3_RATE, params::GLOBAL_LFO_FREQ_2};
-std::array<MenuItem*, 3> child17 = {
+std::array<MenuItem*, 4> child17 = {
     &lfo3TypeMenu,
     &lfo3SyncMenu,
+    &lfo3PhaseMenu,
     &lfo3RateMenu,
 };
 HorizontalMenu lfo3Menu{STRING_FOR_LFO3, child17};
 lfo::Type lfo4TypeMenu{STRING_FOR_SHAPE, STRING_FOR_LFO_TYPE, LFO4_ID};
 lfo::Sync lfo4SyncMenu{STRING_FOR_SYNC, STRING_FOR_LFO_SYNC, LFO4_ID};
+lfo::Phase lfo4PhaseMenu{STRING_FOR_LFO_PHASE, STRING_FOR_LFO_PHASE_TITLE, LFO4_ID};
 patched_param::Integer lfo4RateMenu{STRING_FOR_RATE, STRING_FOR_LFO4_RATE, params::LOCAL_LFO_LOCAL_FREQ_2};
-std::array<MenuItem*, 3> child18 = {
+std::array<MenuItem*, 4> child18 = {
     &lfo4TypeMenu,
     &lfo4SyncMenu,
+    &lfo4PhaseMenu,
     &lfo4RateMenu,
 };
 HorizontalMenu lfo4Menu{STRING_FOR_LFO4, child18};

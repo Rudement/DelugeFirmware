@@ -23,6 +23,7 @@
 #include "storage/storage_manager.h"
 #include "util/cfunctions.h"
 #include <cstring>
+#include <type_traits>
 
 namespace params = deluge::modulation::params;
 
@@ -112,11 +113,6 @@ void visitParamManager(TimelineCounter* tc, ModControllable* mc, ParamManager* p
 	}
 }
 
-/// Visit every param in the song, in a deterministic order.
-///
-/// Order matters: the second capture compares positionally against the first, so the walk has
-/// to produce the same sequence both times. It does as long as the song's clips and rows have
-/// not changed, and the count check in capture() catches it when they have.
 /// Visit every param OWNER in the song -- the song itself, each clip, each Sound kit row -- in a
 /// fixed order, with the pointers as they are right now.
 template <typename F>
@@ -182,12 +178,11 @@ void walkOwners(F&& fn) {
 	}
 }
 
-/// Visit every param in the song, in a deterministic order: walkOwners, one visitParamManager
-/// per owner.
+/// Visit every param in the song: walkOwners, one visitParamManager per owner.
 ///
-/// Order matters: comparisons between captures are positional, so the walk has to produce the
-/// same sequence every time. It does as long as the song's clips and rows have not changed, and
-/// every caller checks the count against the baseline's to catch it when they have.
+/// The order is only relied on in the song file, where positions are the order the saved song
+/// walks. In memory, values are matched to the bank by owner (walkMapped), so moving a clip row or
+/// a kit row changes nothing.
 template <typename F>
 void walkSong(F&& fn) {
 	walkOwners([&](TimelineCounter* tc, ModControllable* mc, ParamManager* pm, NoteRow* nr, int32_t noteRowId,
@@ -303,28 +298,222 @@ int32_t countMidiTail() {
 }
 
 /// A slot is sparse, so it can differ from the baseline in more places than one morph can
-/// carry: you drift further from slot 1 with every capture. 2048 entries is 16KB, and with the
-/// baseline the whole bank tops out near 290KB -- see the SDRAM note in the phase 2 handoff.
+/// carry: you drift further from slot 1 with every capture. 2048 entries is 16KB. Past this a
+/// capture re-bases the bank on the song as it is now (Morph::rebase), which is what a save and
+/// reload does anyway.
 constexpr int32_t kMaxSlotEntries = 2048;
 
-/// Reads one slot's value at successive walk positions. Positions must be asked for in
-/// ascending order, which is how the walk produces them, so reading a slot is one forward merge
-/// of its entries over the baseline and never a search.
-struct SlotReader {
+/// A slot can differ from the current baseline in more places once the bank has been re-based or
+/// saved and reloaded. 8192 entries is 64KB in memory, 128KB of hex in the file.
+constexpr int32_t kMaxSavedEntries = 8192;
+
+[[nodiscard]] int32_t entryPos(MorphSlotEntry const& e) {
+	return static_cast<int32_t>(static_cast<uint32_t>(e.index) & ~kMorphUnknown);
+}
+
+[[nodiscard]] bool entryUnknown(MorphSlotEntry const& e) {
+	return (static_cast<uint32_t>(e.index) & kMorphUnknown) != 0;
+}
+
+/// One past the last position an entry covers. A "no value" entry covers a run: its value is the length.
+[[nodiscard]] int32_t entryEnd(MorphSlotEntry const& e) {
+	return entryPos(e) + (entryUnknown(e) ? e.value : 1);
+}
+
+/// Build a slot's entries over positions [0, n): a value wherever get() gives one that differs from
+/// base, and one "no value" run for each stretch where get() gives none. Returns the entry count;
+/// with out == nullptr it only counts. get() is called once per position, in ascending order.
+template <typename Get>
+int32_t buildSlotEntries(int32_t n, int32_t const* base, Get&& get, MorphSlotEntry* out) {
+	int32_t e = 0;
+	int32_t runEnd = -1; // one past the "no value" run being extended, or -1
+	for (int32_t i = 0; i < n; i++) {
+		int32_t v = 0;
+		if (!get(i, v)) {
+			if (runEnd == i) {
+				if (out) {
+					out[e - 1].value++;
+				}
+			}
+			else {
+				if (out) {
+					out[e] = MorphSlotEntry{static_cast<int32_t>(static_cast<uint32_t>(i) | kMorphUnknown), 1};
+				}
+				e++;
+			}
+			runEnd = i + 1;
+			continue;
+		}
+		if (v != base[i]) {
+			if (out) {
+				out[e] = MorphSlotEntry{i, v};
+			}
+			e++;
+		}
+	}
+	return e;
+}
+
+[[nodiscard]] bool keyLess(MorphOwnerKey const& a, MorphOwnerKey const& b) {
+	if (a.tc != b.tc) {
+		return a.tc < b.tc;
+	}
+	if (a.output != b.output) {
+		return a.output < b.output;
+	}
+	if (a.drum != b.drum) {
+		return a.drum < b.drum;
+	}
+	if (a.kind != b.kind) {
+		return a.kind < b.kind;
+	}
+	return a.cc < b.cc;
+}
+
+/// Same owner, ignoring which CC: all of one MIDI clip's CC owners.
+[[nodiscard]] bool sameOwnerAnyCc(MorphOwnerKey const& a, MorphOwnerKey const& b) {
+	return a.tc == b.tc && a.output == b.output && a.drum == b.drum && a.kind == b.kind;
+}
+
+[[nodiscard]] bool keyEqual(MorphOwnerKey const& a, MorphOwnerKey const& b) {
+	return sameOwnerAnyCc(a, b) && a.cc == b.cc;
+}
+
+/// Who an owner the walk is visiting is. Identity only -- the pointers are never followed later.
+/// For a MIDI owner the cc is filled in per value.
+MorphOwnerKey keyOf(TimelineCounter* tc, NoteRow* nr, bool isSong, bool isMidi) {
+	MorphOwnerKey key{};
+	key.tc = reinterpret_cast<uintptr_t>(tc);
+	if (!isSong) {
+		key.output = reinterpret_cast<uintptr_t>(static_cast<Clip*>(tc)->output);
+	}
+	key.drum = nr ? reinterpret_cast<uintptr_t>(nr->drum) : 0;
+	key.kind = isSong ? 0 : (isMidi ? 2 : 1);
+	return key;
+}
+
+/// How many owner-table entries the live song would need: one per param owner, one per MIDI CC.
+int32_t countOwnerRecords() {
+	int32_t total = 0;
+	walkOwners(
+	    [&](TimelineCounter* tc, ModControllable* mc, ParamManager* pm, NoteRow*, int32_t, bool isSong, bool isMidi) {
+		    OwnerLayout layout = layoutOf(tc, mc, pm, isSong, isMidi);
+		    if (layout.valid) {
+			    total += isMidi ? layout.size() : 1;
+		    }
+	    });
+	return total;
+}
+
+/// A non-owning reference to a callable. Lets walkMapped be compiled once instead of once per caller:
+/// the firmware image has only a few KB to spare before the bootloader can no longer load it.
+template <typename Sig>
+class FnRef;
+template <typename R, typename... A>
+class FnRef<R(A...)> {
+public:
+	template <typename F>
+	FnRef(F&& f) // NOLINT: implicit on purpose, so callers pass lambdas directly
+	    : obj_(const_cast<void*>(static_cast<void const*>(&f))),
+	      call_([](void* o, A... a) -> R { return (*static_cast<std::remove_reference_t<F>*>(o))(a...); }) {}
+	R operator()(A... a) const { return call_(obj_, a...); }
+
+private:
+	void* obj_;
+	R (*call_)(void*, A...);
+};
+
+/// Sort records of `size` bytes (at most 16) with `less`. One small shell sort for every list Morph
+/// sorts (owner index, delta groups, deltas), in place of a std::sort instantiation per list --
+/// again for the image size. Runs on the UI thread only; lists are at most a few thousand long.
+void sortRecords(void* base, int32_t n, int32_t size, bool (*less)(void const*, void const*, void const*),
+                 void const* ctx) {
+	auto* b = static_cast<uint8_t*>(base);
+	uint8_t tmp[16];
+	for (int32_t gap = n >> 1; gap > 0; gap >>= 1) {
+		for (int32_t i = gap; i < n; i++) {
+			memcpy(tmp, b + i * size, size);
+			int32_t j = i;
+			while (j >= gap && less(tmp, b + (j - gap) * size, ctx)) {
+				memcpy(b + j * size, b + (j - gap) * size, size);
+				j -= gap;
+			}
+			memcpy(b + j * size, tmp, size);
+		}
+	}
+}
+
+static_assert(sizeof(MorphDelta) <= 16 && sizeof(MorphDeltaGroup) <= 16, "sortRecords buffer");
+
+/// Walk the live song against an owner table, in walk order. For every live value:
+/// onValue(baseline position, or -1 if the table doesn't have it, value). Before the values of an
+/// owner the table doesn't have: onNewOwner(key, size). find(key, size) returns the owner's first
+/// baseline position, or -1.
+[[gnu::noinline]] void walkMapped(FnRef<int32_t(MorphOwnerKey const&, int32_t)> find,
+                                  FnRef<void(MorphOwnerKey const&, int32_t)> onNewOwner,
+                                  FnRef<void(int32_t, int32_t)> onValue) {
+	walkOwners([&](TimelineCounter* tc, ModControllable* mc, ParamManager* pm, NoteRow* nr, int32_t noteRowId,
+	               bool isSong, bool isMidi) {
+		OwnerLayout layout = layoutOf(tc, mc, pm, isSong, isMidi);
+		if (!layout.valid) {
+			return;
+		}
+		MorphOwnerKey key = keyOf(tc, nr, isSong, isMidi);
+		if (isMidi) {
+			for (int32_t i = 0; i < layout.midi->params.getNumElements(); i++) {
+				MIDIParam* param = layout.midi->params.getElement(i);
+				key.cc = param->cc;
+				int32_t pos = find(key, 1);
+				if (pos < 0) {
+					onNewOwner(key, 1);
+				}
+				onValue(pos, param->param.getCurrentValue());
+			}
+			return;
+		}
+		const int32_t start = find(key, layout.size());
+		if (start < 0) {
+			onNewOwner(key, layout.size());
+		}
+		int32_t k = 0;
+		visitParamManager(tc, mc, pm, nr, noteRowId, isSong, false,
+		                  [&](TimelineCounter*, ModControllable*, ParamManager*, NoteRow*, int32_t, MorphTarget,
+		                      int32_t, int32_t value) {
+			                  onValue(start >= 0 ? start + k : -1, value);
+			                  k++;
+		                  });
+	});
+}
+
+/// Reads one slot's values at ascending baseline positions: one forward merge, never a search.
+struct SlotCursor {
 	MorphSlot const* slot;
 	int32_t const* baseline;
 	int32_t next = 0;
 
-	int32_t at(int32_t index) {
-		while (next < slot->count && slot->entries[next].index < index) {
+	/// False if the slot has no value at `index`.
+	bool at(int32_t index, int32_t& value) {
+		if (index >= slot->known) {
+			return false;
+		}
+		while (next < slot->count && entryEnd(slot->entries[next]) <= index) {
 			next++;
 		}
-		if (next < slot->count && slot->entries[next].index == index) {
-			return slot->entries[next].value;
+		if (next < slot->count && entryPos(slot->entries[next]) <= index) {
+			if (entryUnknown(slot->entries[next])) {
+				return false; // inside a "no value" run
+			}
+			value = slot->entries[next].value;
+			return true;
 		}
-		return baseline[index];
+		value = baseline[index];
+		return true;
 	}
 };
+
+[[nodiscard]] bool isPresent(uint32_t const* present, int32_t i) {
+	return (present[i >> 5] >> (i & 31)) & 1u;
+}
 
 /// "SLOT 8", "SLOT 8  moved 12" -- slot numbers are shown one-based, as on the knob.
 char const* slotMessage(char const* label, int32_t slot, char const* tail = nullptr, int32_t n = -1) {
@@ -366,6 +555,12 @@ char const* fromToMessage(int32_t fromSlot, int32_t toSlot, char const* tail = n
 
 } // namespace
 
+// Everything Morph does from a button, a menu or the card is compiled for size: none of it is on the
+// audio path, and the firmware image has only a few KB to spare before the bootloader can no longer
+// load it (fix #17 went 2.8 KB over and hung on the logo). apply() below stays at full speed.
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+
 void Morph::setPosition(int32_t raw) {
 	Song* song = currentSong;
 	if (!song) {
@@ -401,6 +596,15 @@ void Morph::freeBank() {
 		baseline = nullptr;
 	}
 	baselineCount = 0;
+	if (owners) {
+		delugeDealloc(owners);
+		owners = nullptr;
+	}
+	if (ownerOrder) {
+		delugeDealloc(ownerOrder);
+		ownerOrder = nullptr;
+	}
+	numOwners = 0;
 	for (MorphSlot& slot : slots) {
 		if (slot.entries) {
 			delugeDealloc(slot.entries);
@@ -412,15 +616,206 @@ void Morph::freeBank() {
 }
 
 void Morph::freeDeltas() {
+	// Groups first: apply() reads them to find the deltas.
+	numGroups = 0;
+	numDeltas = 0;
+	if (groups) {
+		delugeDealloc(groups);
+		groups = nullptr;
+	}
 	if (deltas) {
 		delugeDealloc(deltas);
 		deltas = nullptr;
 	}
-	numDeltas = 0;
 	everApplied = false;
 	endSlotA = -1;
 	endSlotB = -1;
 	endAIsOld = false;
+}
+
+int32_t Morph::findOwner(MorphOwnerKey const& key, int32_t size) const {
+	int32_t lo = 0;
+	int32_t hi = numOwners;
+	while (lo < hi) {
+		int32_t mid = (lo + hi) >> 1;
+		if (keyLess(owners[ownerOrder[mid]].key, key)) {
+			lo = mid + 1;
+		}
+		else {
+			hi = mid;
+		}
+	}
+	for (; lo < numOwners && keyEqual(owners[ownerOrder[lo]].key, key); lo++) {
+		if (!owners[ownerOrder[lo]].dead && owners[ownerOrder[lo]].size == size) {
+			return ownerOrder[lo];
+		}
+	}
+	return -1;
+}
+
+void Morph::forget(void const* object) {
+	if (!object || numOwners <= 0) {
+		return;
+	}
+	const auto p = reinterpret_cast<uintptr_t>(object);
+	for (int32_t i = 0; i < numOwners; i++) {
+		MorphOwnerKey const& key = owners[i].key;
+		if (key.tc == p || key.output == p || key.drum == p) {
+			owners[i].dead = true;
+		}
+	}
+}
+
+void Morph::rebuildOwnerOrder() {
+	for (int32_t i = 0; i < numOwners; i++) {
+		ownerOrder[i] = i;
+	}
+	sortRecords(
+	    ownerOrder, numOwners, sizeof(int32_t),
+	    [](void const* a, void const* b, void const* ctx) {
+		    auto const* table = static_cast<MorphOwner const*>(ctx);
+		    return keyLess(table[*static_cast<int32_t const*>(a)].key, table[*static_cast<int32_t const*>(b)].key);
+	    },
+	    owners);
+}
+
+bool Morph::buildGroups() {
+	numGroups = 0;
+	if (groups) {
+		delugeDealloc(groups);
+		groups = nullptr;
+	}
+	if (numDeltas <= 0) {
+		return true;
+	}
+	auto* fresh =
+	    static_cast<MorphDeltaGroup*>(GeneralMemoryAllocator::get().allocLowSpeed(numDeltas * sizeof(MorphDeltaGroup)));
+	if (!fresh) {
+		freeDeltas();
+		return false;
+	}
+	// Deltas are in ascending position order and owners tile the baseline in that order, so one
+	// forward pass puts each delta with its owner.
+	int32_t n = 0;
+	int32_t o = 0;
+	int32_t lastOwner = -1;
+	for (int32_t d = 0; d < numDeltas; d++) {
+		const int32_t index = deltas[d].index;
+		while (o < numOwners && owners[o].start + owners[o].size <= index) {
+			o++;
+		}
+		if (o >= numOwners || index < owners[o].start) {
+			lastOwner = -1; // can't happen: owners cover the whole baseline. Never write what can't be placed.
+			continue;
+		}
+		if (o == lastOwner) {
+			fresh[n - 1].count++;
+		}
+		else {
+			fresh[n++] = MorphDeltaGroup{o, d, 1};
+			lastOwner = o;
+		}
+	}
+	sortRecords(
+	    fresh, n, sizeof(MorphDeltaGroup),
+	    [](void const* a, void const* b, void const* ctx) {
+		    auto const* table = static_cast<MorphOwner const*>(ctx);
+		    return keyLess(table[static_cast<MorphDeltaGroup const*>(a)->owner].key,
+		                   table[static_cast<MorphDeltaGroup const*>(b)->owner].key);
+	    },
+	    owners);
+	groups = fresh;
+	numGroups = n;
+	return true;
+}
+
+bool Morph::slotValue(MorphSlot const& slot, int32_t index, int32_t& value) const {
+	if (index < 0 || index >= slot.known || index >= baselineCount) {
+		return false;
+	}
+	// The first entry that ends past `index`; it covers `index` if it starts at or before it.
+	int32_t lo = 0;
+	int32_t hi = slot.count;
+	while (lo < hi) {
+		int32_t mid = (lo + hi) >> 1;
+		if (entryEnd(slot.entries[mid]) <= index) {
+			lo = mid + 1;
+		}
+		else {
+			hi = mid;
+		}
+	}
+	if (lo < slot.count && entryPos(slot.entries[lo]) <= index) {
+		if (entryUnknown(slot.entries[lo])) {
+			return false;
+		}
+		value = slot.entries[lo].value;
+		return true;
+	}
+	value = baseline[index];
+	return true;
+}
+
+bool Morph::rebase(int32_t const* now, uint32_t const* present) {
+	auto& allocator = GeneralMemoryAllocator::get();
+	const int32_t n = baselineCount;
+	auto* newBase = static_cast<int32_t*>(allocator.allocLowSpeed((n > 0 ? n : 1) * sizeof(int32_t)));
+	if (!newBase) {
+		return false;
+	}
+	// The song as it is now, and the old baseline wherever the song no longer has that owner.
+	for (int32_t i = 0; i < n; i++) {
+		newBase[i] = isPresent(present, i) ? now[i] : baseline[i];
+	}
+
+	// Count first, so nothing changes unless every slot fits.
+	int32_t counts[kMorphNumSlots] = {};
+	for (int32_t s = 0; s < kMorphNumSlots; s++) {
+		if (!slots[s].used) {
+			continue;
+		}
+		SlotCursor cursor{&slots[s], baseline};
+		counts[s] =
+		    buildSlotEntries(slots[s].known, newBase, [&](int32_t i, int32_t& v) { return cursor.at(i, v); }, nullptr);
+		if (counts[s] > kMaxSavedEntries) {
+			delugeDealloc(newBase);
+			return false;
+		}
+	}
+
+	MorphSlotEntry* fresh[kMorphNumSlots] = {};
+	for (int32_t s = 0; s < kMorphNumSlots; s++) {
+		if (counts[s] <= 0) {
+			continue;
+		}
+		fresh[s] = static_cast<MorphSlotEntry*>(allocator.allocLowSpeed(counts[s] * sizeof(MorphSlotEntry)));
+		if (!fresh[s]) {
+			for (MorphSlotEntry* f : fresh) {
+				if (f) {
+					delugeDealloc(f);
+				}
+			}
+			delugeDealloc(newBase);
+			return false;
+		}
+		SlotCursor cursor{&slots[s], baseline};
+		buildSlotEntries(slots[s].known, newBase, [&](int32_t i, int32_t& v) { return cursor.at(i, v); }, fresh[s]);
+	}
+
+	// Every slot keeps exactly the values it had; only what they are stored against changes.
+	for (int32_t s = 0; s < kMorphNumSlots; s++) {
+		if (!slots[s].used) {
+			continue;
+		}
+		if (slots[s].entries) {
+			delugeDealloc(slots[s].entries);
+		}
+		slots[s].entries = fresh[s];
+		slots[s].count = counts[s];
+	}
+	delugeDealloc(baseline);
+	baseline = newBase;
+	return true;
 }
 
 void Morph::showEnd(bool atB) {
@@ -432,24 +827,8 @@ void Morph::showEnd(bool atB) {
 }
 
 void Morph::clear() {
-	freeBank();
 	freeDeltas();
-}
-
-void Morph::startBank(int32_t* walk, int32_t count, int32_t slot) {
 	freeBank();
-	// The walk buffer was sized for the largest song; keep only what this one used.
-	if (count > 0) {
-		GeneralMemoryAllocator::get().shortenRight(walk, count * sizeof(int32_t));
-	}
-	// The baseline is a hidden reference, not a slot. The first slot captured is identical to
-	// it, so it has no entries -- but it is an ordinary slot all the same, and replacing it later
-	// only gives it entries. The baseline itself never changes, so no other slot moves.
-	baseline = walk;
-	baselineCount = count;
-	slots[slot].used = true;
-	numSlotsUsed = 1;
-	referenceSlot = slot;
 }
 
 void Morph::showSlot(int32_t slot) {
@@ -496,181 +875,282 @@ void Morph::captureInto(int32_t targetSlot) {
 		}
 	}
 
-	// Size the walk buffer to this song. The count is one call per owner, so it costs nothing.
+	// Size the buffers to this song. The counts are one call per owner, so they cost nothing.
 	const int32_t capacity = countSong();
 	if (capacity > kMaxSnapshotValues) {
 		display->displayPopup(kMsgFull);
 		return;
 	}
-	auto* now = static_cast<int32_t*>(
-	    GeneralMemoryAllocator::get().allocLowSpeed((capacity > 0 ? capacity : 1) * sizeof(int32_t)));
-	if (!now) {
+	const int32_t liveOwners = countOwnerRecords();
+	const int32_t oldCount = (baseline != nullptr) ? baselineCount : 0;
+	const bool havePrev = (baseline != nullptr) && referenceSlot >= 0 && slots[referenceSlot].used;
+
+	auto& allocator = GeneralMemoryAllocator::get();
+	// The live value at every baseline position, which positions the song still has, and
+	// everything the bank has not seen yet (appended to the baseline if this capture is kept).
+	auto* now = static_cast<int32_t*>(allocator.allocLowSpeed((oldCount > 0 ? oldCount : 1) * sizeof(int32_t)));
+	auto* present =
+	    static_cast<uint32_t*>(allocator.allocLowSpeed(((oldCount + 31) / 32 > 0 ? (oldCount + 31) / 32 : 1) * 4));
+	auto* newVals = static_cast<int32_t*>(allocator.allocLowSpeed((capacity > 0 ? capacity : 1) * sizeof(int32_t)));
+	auto* newOwners =
+	    static_cast<MorphOwner*>(allocator.allocLowSpeed((liveOwners > 0 ? liveOwners : 1) * sizeof(MorphOwner)));
+	MorphDelta* newDeltas =
+	    havePrev ? static_cast<MorphDelta*>(allocator.allocLowSpeed(kMaxDeltas * sizeof(MorphDelta))) : nullptr;
+
+	auto discard = [&]() {
+		for (void* p : {static_cast<void*>(now), static_cast<void*>(present), static_cast<void*>(newVals),
+		                static_cast<void*>(newOwners), static_cast<void*>(newDeltas)}) {
+			if (p) {
+				delugeDealloc(p);
+			}
+		}
+	};
+	if (!now || !present || !newVals || !newOwners || (havePrev && !newDeltas)) {
+		discard();
 		display->displayPopup(kMsgMem);
 		return;
 	}
+	memset(present, 0, ((oldCount + 31) / 32 > 0 ? (oldCount + 31) / 32 : 1) * 4);
 
-	const bool haveBank = (baseline != nullptr);
-	const bool havePrev = haveBank && referenceSlot >= 0 && slots[referenceSlot].used;
-	MorphDelta* newDeltas = nullptr;
-	if (havePrev) {
-		newDeltas =
-		    static_cast<MorphDelta*>(GeneralMemoryAllocator::get().allocLowSpeed(kMaxDeltas * sizeof(MorphDelta)));
-		if (!newDeltas) {
-			delugeDealloc(now);
-			display->displayPopup(kMsgMem);
-			return;
-		}
-	}
+	// One walk records the state by owner identity: values the bank already has go to their
+	// baseline position wherever the owner now sits in the song; new owners are collected.
+	int32_t walked = 0;
+	int32_t numNew = 0;
+	int32_t numNewOwners = 0;
+	bool shapeOk = true;
+	walkMapped(
+	    [this](MorphOwnerKey const& key, int32_t size) -> int32_t {
+		    int32_t o = findOwner(key, size);
+		    return (o >= 0) ? owners[o].start : -1;
+	    },
+	    [&](MorphOwnerKey const& key, int32_t size) {
+		    if (numNewOwners < liveOwners) {
+			    newOwners[numNewOwners++] = MorphOwner{key, oldCount + numNew, size};
+		    }
+		    else {
+			    shapeOk = false;
+		    }
+	    },
+	    [&](int32_t pos, int32_t value) {
+		    walked++;
+		    if (pos >= 0) {
+			    if (pos < oldCount) {
+				    now[pos] = value;
+				    present[pos >> 5] |= 1u << (pos & 31);
+			    }
+		    }
+		    else if (numNew < capacity) {
+			    newVals[numNew++] = value;
+		    }
+		    else {
+			    shapeOk = false;
+		    }
+	    });
 
-	SlotReader prev{havePrev ? &slots[referenceSlot] : nullptr, baseline};
-	int32_t count = 0;
-	int32_t found = 0;
-	int32_t differsFromBaseline = 0;
-	bool overflowed = false;
-
-	// One walk does three jobs: it records the state, counts how far it has drifted from the
-	// baseline (the size of the slot it will become), and, where it differs from the slot it is
-	// morphing from, records the identity needed to write the param back later.
-	walkSong([&](TimelineCounter* tc, ModControllable* mc, ParamManager* pm, NoteRow* nr, int32_t noteRowId,
-	             MorphTarget target, int32_t paramId, int32_t value) {
-		if (count < capacity) {
-			now[count] = value;
-			if (haveBank && count < baselineCount) {
-				if (baseline[count] != value) {
-					differsFromBaseline++;
-				}
-				if (havePrev) {
-					int32_t from = prev.at(count);
-					if (from != value) {
-						if (found < kMaxDeltas) {
-							MorphDelta& d = newDeltas[found++];
-							d.index = count;
-							d.valueA = from;
-							d.valueB = value;
-						}
-						else {
-							overflowed = true;
-						}
-					}
-				}
-			}
-		}
-		count++;
-	});
-
-	auto discard = [&]() {
-		delugeDealloc(now);
-		if (newDeltas) {
-			delugeDealloc(newDeltas);
-		}
-	};
-
-	// The count and the walk disagree only if the song changed between the two, which it cannot
-	// on this thread -- but never trust a buffer size you did not check.
-	if (count != capacity) {
+	// The counts and the walk disagree only if the song changed between them, which it cannot on
+	// this thread -- but never trust a buffer size you did not check.
+	if (walked != capacity || !shapeOk) {
 		discard();
 		display->displayPopup(kMsgFull);
 		return;
 	}
 
-	// First capture: this walk becomes the baseline, and the slot it went into matches it
-	// exactly. Nothing to morph from yet.
-	if (!haveBank) {
+	// First capture: this walk becomes the baseline, and the slot it went into matches it exactly.
+	// Nothing to morph from yet.
+	if (!baseline) {
+		auto* order =
+		    static_cast<int32_t*>(allocator.allocLowSpeed((numNewOwners > 0 ? numNewOwners : 1) * sizeof(int32_t)));
+		if (!order) {
+			discard();
+			display->displayPopup(kMsgMem);
+			return;
+		}
+		delugeDealloc(now);
+		delugeDealloc(present);
 		freeDeltas();
-		startBank(now, count, slot);
+		freeBank();
+		// The buffers were sized for the whole song; keep only what this one used.
+		if (numNew > 0) {
+			allocator.shortenRight(newVals, numNew * sizeof(int32_t));
+		}
+		if (numNewOwners > 0) {
+			allocator.shortenRight(newOwners, numNewOwners * sizeof(MorphOwner));
+		}
+		baseline = newVals;
+		baselineCount = numNew;
+		owners = newOwners;
+		numOwners = numNewOwners;
+		ownerOrder = order;
+		rebuildOwnerOrder();
+		slots[slot].used = true;
+		slots[slot].known = baselineCount;
+		numSlotsUsed = 1;
+		referenceSlot = slot;
 		setPosition(params::kMorphDefault);
 		showResult(slotMessage("SLOT ", slot));
 		return;
 	}
 
-	// The walk produced a different number of params than the baseline, so the song's clips or
-	// rows changed and every slot's positions now point at the wrong params. All sixteen go at
-	// once, and loudly: losing them silently is worse than being told. This capture starts the
-	// new bank, in the slot it was aimed at.
-	if (count != baselineCount) {
-		if (newDeltas) {
-			delugeDealloc(newDeltas);
+	// The morph from the slot captured or cued last: every value both it and the song have that
+	// differs. Something the earlier slot never saw (a track added since) is not part of it.
+	int32_t found = 0;
+	bool overflowed = false;
+	if (havePrev) {
+		SlotCursor prev{&slots[referenceSlot], baseline};
+		for (int32_t i = 0; i < oldCount; i++) {
+			if (!isPresent(present, i)) {
+				continue;
+			}
+			int32_t from;
+			if (!prev.at(i, from) || from == now[i]) {
+				continue;
+			}
+			if (found < kMaxDeltas) {
+				newDeltas[found++] = MorphDelta{i, from, now[i]};
+			}
+			else {
+				overflowed = true;
+			}
 		}
-		freeDeltas();
-		startBank(now, count, slot);
-		setPosition(params::kMorphDefault);
-		showResult("BANK RESET  song changed");
-		return;
 	}
 
-	// Too much changed to morph, or to store. Refuse and leave the bank and the current morph
-	// exactly as they were.
-	if (overflowed || differsFromBaseline > kMaxSlotEntries) {
+	// Too much changed to morph. Refuse and leave the bank and the current morph exactly as they were.
+	if (overflowed) {
 		discard();
-		showResult(withNumber("TOO MANY  moved ", overflowed ? found : differsFromBaseline));
+		showResult(withNumber("TOO MANY  moved ", found));
 		return;
 	}
 
 	// A plain capture identical to the slot it would morph from would only fill the bank with a
-	// duplicate, and the current morph is still valid, so leave it armed. A replace goes ahead
-	// regardless: you asked for that slot to hold this state.
-	if (found == 0 && !replacing) {
+	// duplicate, and the current morph is still valid, so leave it armed. Something new in the song
+	// (a track, a kit row, a MIDI CC) is worth a slot even with nothing else moved. A replace goes
+	// ahead regardless: you asked for that slot to hold this state.
+	if (found == 0 && numNew == 0 && !replacing) {
 		discard();
 		showResult(slotMessage("NO CHANGE  from slot ", referenceSlot));
 		return;
 	}
 
+	// The new slot: where the song now differs from the baseline, plus one "no value" run wherever
+	// owners the bank knows are gone from the song (a deleted track, a swapped preset).
+	auto liveValue = [&](int32_t i, int32_t& v) {
+		if (!isPresent(present, i)) {
+			return false;
+		}
+		v = now[i];
+		return true;
+	};
+	int32_t differs = buildSlotEntries(oldCount, baseline, liveValue, nullptr);
+	if (differs > kMaxSlotEntries) {
+		// Drifted far from the first capture: store every slot against the song as it is now instead
+		// (what a save and reload does). The slots' values do not change.
+		if (!rebase(now, present)) {
+			discard();
+			showResult(withNumber("TOO MANY  moved ", differs));
+			return;
+		}
+		differs = buildSlotEntries(oldCount, baseline, liveValue, nullptr);
+		if (differs > kMaxSlotEntries) {
+			discard(); // only "no value" runs left: can't happen short of hundreds of deleted tracks
+			showResult(withNumber("TOO MANY  moved ", differs));
+			return;
+		}
+	}
+
 	MorphSlotEntry* entries = nullptr;
-	if (differsFromBaseline > 0) {
-		entries = static_cast<MorphSlotEntry*>(
-		    GeneralMemoryAllocator::get().allocLowSpeed(differsFromBaseline * sizeof(MorphSlotEntry)));
+	if (differs > 0) {
+		entries = static_cast<MorphSlotEntry*>(allocator.allocLowSpeed(differs * sizeof(MorphSlotEntry)));
 		if (!entries) {
 			discard();
 			display->displayPopup(kMsgMem);
 			return;
 		}
-		int32_t e = 0;
-		for (int32_t i = 0; i < count && e < differsFromBaseline; i++) {
-			if (now[i] != baseline[i]) {
-				entries[e].index = i;
-				entries[e].value = now[i];
-				e++;
+		buildSlotEntries(oldCount, baseline, liveValue, entries);
+	}
+
+	// Whatever is new joins the baseline. Allocate before letting anything go, so running out of
+	// memory leaves the bank and the morph as they were.
+	int32_t* grownBase = nullptr;
+	MorphOwner* grownOwners = nullptr;
+	int32_t* grownOrder = nullptr;
+	if (numNew > 0) {
+		grownBase = static_cast<int32_t*>(allocator.allocLowSpeed((oldCount + numNew) * sizeof(int32_t)));
+		grownOwners =
+		    static_cast<MorphOwner*>(allocator.allocLowSpeed((numOwners + numNewOwners) * sizeof(MorphOwner)));
+		grownOrder = static_cast<int32_t*>(allocator.allocLowSpeed((numOwners + numNewOwners) * sizeof(int32_t)));
+		if (!grownBase || !grownOwners || !grownOrder) {
+			for (void* p : {static_cast<void*>(grownBase), static_cast<void*>(grownOwners),
+			                static_cast<void*>(grownOrder), static_cast<void*>(entries)}) {
+				if (p) {
+					delugeDealloc(p);
+				}
 			}
+			discard();
+			display->displayPopup(kMsgMem);
+			return;
 		}
 	}
+
+	// From here on nothing can fail. Disarm first: apply() reads the owner table through the groups.
+	const int32_t fromSlot = referenceSlot;
+	MorphSlot& dest = slots[slot];
+	const bool wasUsed = dest.used;
+	// Replacing the slot you are on: the sweep runs from its old version to its new one.
+	const bool fromOld = replacing && (fromSlot == slot) && dest.used;
+	freeDeltas();
+
+	if (numNew > 0) {
+		memcpy(grownBase, baseline, oldCount * sizeof(int32_t));
+		memcpy(grownBase + oldCount, newVals, numNew * sizeof(int32_t));
+		memcpy(grownOwners, owners, numOwners * sizeof(MorphOwner));
+		memcpy(grownOwners + numOwners, newOwners, numNewOwners * sizeof(MorphOwner));
+		delugeDealloc(baseline);
+		delugeDealloc(owners);
+		delugeDealloc(ownerOrder);
+		baseline = grownBase;
+		baselineCount = oldCount + numNew;
+		owners = grownOwners;
+		numOwners += numNewOwners;
+		ownerOrder = grownOrder;
+		rebuildOwnerOrder();
+	}
 	delugeDealloc(now);
+	delugeDealloc(present);
+	delugeDealloc(newVals);
+	delugeDealloc(newOwners);
 
 	// Only now is the old content let go: the walk above read it through `prev` if this slot was
 	// also the one being morphed from.
-	MorphSlot& dest = slots[slot];
-	const bool wasUsed = dest.used;
-	const int32_t fromSlot = referenceSlot;
-	// Replacing the slot you are on: the sweep runs from its old version to its new one.
-	const bool fromOld = replacing && (fromSlot == slot) && dest.used;
 	if (dest.entries) {
 		delugeDealloc(dest.entries);
 	}
 	dest.entries = entries;
-	dest.count = differsFromBaseline;
+	dest.count = differs;
+	dest.known = baselineCount;
 	dest.used = true;
 	if (!wasUsed) {
 		numSlotsUsed++;
 	}
 	referenceSlot = slot;
 
-	freeDeltas();
 	if (found > 0) {
 		deltas = newDeltas;
-		deltaWalkCount = count;
 		numDeltas = found;
-		endSlotA = fromSlot;
-		endSlotB = slot;
-		endAIsOld = fromOld;
-		// B is the state the song is in right now -- you just stamped it. Parking the position
-		// at the B end means capturing changes nothing you can hear, and turning sweeps back
-		// toward A.
-		setPosition(2147483647);
+		if (buildGroups()) {
+			endSlotA = fromSlot;
+			endSlotB = slot;
+			endAIsOld = fromOld;
+			// B is the state the song is in right now -- you just stamped it. Parking the position
+			// at the B end means capturing changes nothing you can hear, and turning sweeps back
+			// toward A.
+			setPosition(2147483647);
+		}
 	}
 	else if (newDeltas) {
 		delugeDealloc(newDeltas);
 	}
 	// Name both ends. A replace also says so, since the slot number alone looks like a capture.
-	if (found > 0) {
+	if (numDeltas > 0) {
 		showResult(
 		    fromToMessage(fromSlot, slot, (replacing && wasUsed) ? "  REPLACED  moved " : "  moved ", found, fromOld));
 	}
@@ -698,44 +1178,44 @@ bool Morph::cue(int32_t slot) {
 	}
 
 	// A is the song as it is right now, B is the slot. No stored state is needed for A: the walk
-	// reads it live, which is what makes a cue mean "take me there from here".
-	SlotReader target{&slots[slot], baseline};
-	int32_t count = 0;
+	// reads it live, which is what makes a cue mean "take me there from here". Each live value is
+	// matched to the slot by its owner, wherever that owner now sits; anything the slot has no value
+	// for (added since, or a different preset) is left alone.
+	MorphSlot const& target = slots[slot];
 	int32_t found = 0;
 	bool overflowed = false;
-
-	walkSong([&](TimelineCounter* tc, ModControllable* mc, ParamManager* pm, NoteRow* nr, int32_t noteRowId,
-	             MorphTarget kind, int32_t paramId, int32_t value) {
-		if (count < baselineCount) {
-			int32_t to = target.at(count);
-			if (to != value) {
-				if (found < kMaxDeltas) {
-					MorphDelta& d = newDeltas[found++];
-					d.index = count;
-					d.valueA = value;
-					d.valueB = to;
-				}
-				else {
-					overflowed = true;
-				}
-			}
-		}
-		count++;
-	});
-
-	if (count != baselineCount) {
-		delugeDealloc(newDeltas);
-		clear();
-		setPosition(params::kMorphDefault);
-		showResult("BANK RESET  song changed");
-		return false;
-	}
+	walkMapped(
+	    [this](MorphOwnerKey const& key, int32_t size) -> int32_t {
+		    int32_t o = findOwner(key, size);
+		    return (o >= 0) ? owners[o].start : -1;
+	    },
+	    [](MorphOwnerKey const&, int32_t) {},
+	    [&](int32_t pos, int32_t value) {
+		    int32_t to;
+		    if (pos < 0 || !slotValue(target, pos, to) || to == value) {
+			    return;
+		    }
+		    if (found < kMaxDeltas) {
+			    newDeltas[found++] = MorphDelta{pos, value, to};
+		    }
+		    else {
+			    overflowed = true;
+		    }
+	    });
 
 	if (overflowed) {
 		delugeDealloc(newDeltas);
 		showResult(withNumber("TOO MANY  moved ", found));
 		return false;
 	}
+
+	// The walk visits owners in song order, which can differ from bank order once rows have moved.
+	sortRecords(
+	    newDeltas, found, sizeof(MorphDelta),
+	    [](void const* a, void const* b, void const*) {
+		    return static_cast<MorphDelta const*>(a)->index < static_cast<MorphDelta const*>(b)->index;
+	    },
+	    nullptr);
 
 	freeDeltas();
 	// Show where you were -- the slot captured or cued last -- not "NOW", which does not say.
@@ -749,8 +1229,11 @@ bool Morph::cue(int32_t slot) {
 	}
 
 	deltas = newDeltas;
-	deltaWalkCount = count;
 	numDeltas = found;
+	if (!buildGroups()) {
+		display->displayPopup(kMsgMem);
+		return false;
+	}
 	endSlotA = cameFrom;
 	endSlotB = slot;
 	endAIsOld = false;
@@ -762,8 +1245,10 @@ bool Morph::cue(int32_t slot) {
 	return true;
 }
 
+#pragma GCC pop_options
+
 void Morph::apply() {
-	if (numDeltas <= 0) {
+	if (numDeltas <= 0 || numGroups <= 0) {
 		return;
 	}
 
@@ -787,19 +1272,6 @@ void Morph::apply() {
 	}
 	applyDivider = 0;
 
-	// The delta list holds walk POSITIONS, never pointers. Clips, kit rows and ParamManagers are
-	// freed and moved by ordinary edits -- adding a drum reallocates every NoteRow in the kit,
-	// deleting a clip frees its ParamManager -- and a delta list of raw pointers kept writing
-	// through them from the render path: the hard fault of 2026-09-26. So every apply re-walks
-	// the live song's owners and takes its pointers fresh.
-	//
-	// If the song no longer walks to the count the deltas were built against, the positions mean
-	// different params now. Drop the morph rather than write into the wrong ones.
-	if (countSong() != deltaWalkCount) {
-		freeDeltas();
-		return;
-	}
-
 	lastAppliedPos = raw;
 	everApplied = true;
 
@@ -820,89 +1292,113 @@ void Morph::apply() {
 	static char stackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStack* modelStack = setupModelStackWithSong(stackMemory, song);
 
-	// Owner by owner: skip every owner that holds no delta, and inside one that does, jump
-	// straight to each delta's param. Cost is one step per owner plus one per delta.
-	int32_t base = 0;
-	int32_t next = 0;
+	// The deltas hold baseline positions, never pointers. Clips, kit rows and ParamManagers are
+	// freed and moved by ordinary edits -- adding a drum reallocates every NoteRow in the kit,
+	// deleting a clip frees its ParamManager -- and a delta list of raw pointers kept writing
+	// through them from the render path: the hard fault of 2026-09-26. So every apply re-walks the
+	// live song's owners, takes its pointers fresh, and finds each owner's deltas by what the owner
+	// IS (clip, instrument, drum, CC), not where it sits. An owner that is gone is simply not found.
+	// Cost is one lookup per owner plus one step per delta.
 	walkOwners([&](TimelineCounter* tc, ModControllable* mc, ParamManager* pm, NoteRow* nr, int32_t noteRowId,
 	               bool isSong, bool isMidi) {
-		if (next >= numDeltas) {
+		OwnerLayout layout = layoutOf(tc, mc, pm, isSong, isMidi);
+		if (!layout.valid) {
 			return;
 		}
-		OwnerLayout layout = layoutOf(tc, mc, pm, isSong, isMidi);
-		int32_t end = base + layout.size();
-		ModelStackWithThreeMainThings* three = nullptr;
-
-		while (next < numDeltas && deltas[next].index < end) {
-			MorphDelta const& d = deltas[next++];
-			if (d.index < base) {
-				continue; // cannot happen with sorted deltas; never write a position we cannot place
+		// For a MIDI owner the key's cc is 0, so this lands on the first of its CC owners.
+		MorphOwnerKey key = keyOf(tc, nr, isSong, isMidi);
+		int32_t lo = 0;
+		int32_t hi = numGroups;
+		while (lo < hi) {
+			int32_t mid = (lo + hi) >> 1;
+			if (keyLess(owners[groups[mid].owner].key, key)) {
+				lo = mid + 1;
 			}
-			MorphTarget target;
-			int32_t paramId;
-			layout.locate(d.index - base, target, paramId);
+			else {
+				hi = mid;
+			}
+		}
 
-			if (target == MorphTarget::MIDI_CC) {
-				MIDIParamCollection* midi = pm->getMIDIParamCollection();
-				MIDIParam* midiParam = midi->params.getParamFromCC(paramId);
-				if (!midiParam || midiParam->param.isAutomated()) {
+		ModelStackWithThreeMainThings* three = nullptr;
+		for (int32_t g = lo; g < numGroups; g++) {
+			MorphOwner const& owner = owners[groups[g].owner];
+			if (isMidi ? !sameOwnerAnyCc(owner.key, key) : !keyEqual(owner.key, key)) {
+				break;
+			}
+			if (owner.dead || (!isMidi && owner.size != layout.size())) {
+				continue; // freed since, or same identity with a different shape: not what these values belong to
+			}
+
+			for (int32_t i = 0; i < groups[g].count; i++) {
+				MorphDelta const& d = deltas[groups[g].first + i];
+
+				if (isMidi) {
+					const int32_t cc = owner.key.cc;
+					MIDIParamCollection* midi = layout.midi;
+					MIDIParam* midiParam = midi->params.getParamFromCC(cc);
+					if (!midiParam || midiParam->param.isAutomated()) {
+						continue;
+					}
+					if (!three) {
+						ModelStackWithTimelineCounter* withCounter = modelStack->addTimelineCounter(tc);
+						three = withCounter->addOtherTwoThingsButNoNoteRow(mc, pm);
+						if (!three) {
+							return;
+						}
+					}
+					ParamCollectionSummary* summary = pm->getMIDIParamCollectionSummary();
+					ModelStackWithParamCollection* withCollection = three->addParamCollection(midi, summary);
+					ModelStackWithAutoParam* withParam = withCollection->addAutoParam(cc, &midiParam->param);
+					int32_t oldValue = midiParam->param.getCurrentValue();
+					midiParam->param.setCurrentValueWithNoReversionOrRecording(withParam,
+					                                                           interpolate(d.valueA, d.valueB));
+					midi->notifyParamModifiedInSomeWay(withParam, oldValue, false, false, false);
 					continue;
 				}
+
+				MorphTarget target;
+				int32_t paramId;
+				layout.locate(d.index - owner.start, target, paramId);
+
+				// Saturation is not a param -- write the member directly, interpolated like the rest.
+				if (target == MorphTarget::CLIPPING) {
+					int32_t v = interpolate(d.valueA, d.valueB);
+					v = (v < 0) ? 0 : ((v > 255) ? 255 : v);
+					static_cast<ModControllableAudio*>(mc)->clippingAmount = static_cast<uint8_t>(v);
+					continue;
+				}
+
 				if (!three) {
 					ModelStackWithTimelineCounter* withCounter = modelStack->addTimelineCounter(tc);
-					three = withCounter->addOtherTwoThingsButNoNoteRow(mc, pm);
+					three = nr ? withCounter->addNoteRow(noteRowId, nr)->addOtherTwoThings(mc, pm)
+					           : withCounter->addOtherTwoThingsButNoNoteRow(mc, pm);
 					if (!three) {
-						break;
+						return; // the rest of this owner is skipped, not carried
 					}
 				}
-				ParamCollectionSummary* summary = pm->getMIDIParamCollectionSummary();
-				ModelStackWithParamCollection* withCollection = three->addParamCollection(midi, summary);
-				ModelStackWithAutoParam* withParam = withCollection->addAutoParam(paramId, &midiParam->param);
-				int32_t oldValue = midiParam->param.getCurrentValue();
-				midiParam->param.setCurrentValueWithNoReversionOrRecording(withParam, interpolate(d.valueA, d.valueB));
-				midi->notifyParamModifiedInSomeWay(withParam, oldValue, false, false, false);
-				continue;
-			}
 
-			// Saturation is not a param -- write the member directly, interpolated like the rest.
-			if (target == MorphTarget::CLIPPING) {
-				int32_t v = interpolate(d.valueA, d.valueB);
-				v = (v < 0) ? 0 : ((v > 255) ? 255 : v);
-				static_cast<ModControllableAudio*>(mc)->clippingAmount = static_cast<uint8_t>(v);
-				continue;
-			}
-
-			if (!three) {
-				ModelStackWithTimelineCounter* withCounter = modelStack->addTimelineCounter(tc);
-				three = nr ? withCounter->addNoteRow(noteRowId, nr)->addOtherTwoThings(mc, pm)
-				           : withCounter->addOtherTwoThingsButNoNoteRow(mc, pm);
-				if (!three) {
-					break;
+				ModelStackWithAutoParam* withParam = (target == MorphTarget::PATCHED)
+				                                         ? three->getPatchedAutoParamFromId(paramId)
+				                                         : three->getUnpatchedAutoParamFromId(paramId);
+				if (!withParam || !withParam->autoParam) {
+					continue;
 				}
-			}
 
-			ModelStackWithAutoParam* withParam = (target == MorphTarget::PATCHED)
-			                                         ? three->getPatchedAutoParamFromId(paramId)
-			                                         : three->getUnpatchedAutoParamFromId(paramId);
-			if (!withParam || !withParam->autoParam) {
-				continue;
-			}
+				// An automated param writes its own value from its nodes on every tick, so a morph
+				// write would be overwritten and the control would go dead under the hand.
+				if (withParam->autoParam->isAutomated()) {
+					continue;
+				}
 
-			// An automated param writes its own value from its nodes on every tick, so a morph
-			// write would be overwritten and the control would go dead under the hand.
-			if (withParam->autoParam->isAutomated()) {
-				continue;
+				withParam->autoParam->setCurrentValueWithNoReversionOrRecording(withParam,
+				                                                                interpolate(d.valueA, d.valueB));
 			}
-
-			withParam->autoParam->setCurrentValueWithNoReversionOrRecording(withParam, interpolate(d.valueA, d.valueB));
 		}
-		// Anything left in this owner's range after a failed stack build is skipped, not carried.
-		while (next < numDeltas && deltas[next].index < end) {
-			next++;
-		}
-		base = end;
 	});
 }
+
+#pragma GCC push_options
+#pragma GCC optimize("Os")
 
 // ------------------------------------------------------------------------------------------------
 // Saving the bank with the song.
@@ -912,39 +1408,49 @@ void Morph::apply() {
 // the song as loaded IS that state, so it becomes the new baseline and each slot's entries apply on
 // top of it unchanged. Nothing baseline-sized is ever written.
 //
-// Positions are only meaningful for the walk they came from, so every slot carries the walk count.
-// If the loaded song does not walk to the same count, the bank is dropped rather than applied to the
-// wrong params.
+// In the file, positions are in the order the saved song walks, so every slot carries the walk
+// count. If the loaded song does not walk to the same count, the bank is dropped rather than applied
+// to the wrong params. In memory the bank is matched to the song by owner, so saving maps each live
+// position to its owner's baseline position. A value a slot has none for is written as the song's.
 // ------------------------------------------------------------------------------------------------
-
-namespace {
-/// A saved slot can differ from the saved song in more places than from the baseline, since the song
-/// itself has moved on. 8192 entries is 64KB in memory, 128KB of hex in the file.
-constexpr int32_t kMaxSavedEntries = 8192;
-} // namespace
 
 void Morph::writeToFile(Serializer& writer) {
 	if (!baseline || numSlotsUsed <= 0 || !currentSong) {
 		return;
 	}
 	const int32_t capacity = countSong();
-	if (capacity != baselineCount || capacity <= 0) {
-		return; // the song changed shape since the bank was captured: its positions mean nothing now
+	if (capacity <= 0) {
+		return;
 	}
-	auto* now = static_cast<int32_t*>(GeneralMemoryAllocator::get().allocLowSpeed(capacity * sizeof(int32_t)));
-	if (!now) {
+	auto& allocator = GeneralMemoryAllocator::get();
+	auto* liveValue = static_cast<int32_t*>(allocator.allocLowSpeed(capacity * sizeof(int32_t)));
+	auto* livePos = static_cast<int32_t*>(allocator.allocLowSpeed(capacity * sizeof(int32_t)));
+	if (!liveValue || !livePos) {
+		if (liveValue) {
+			delugeDealloc(liveValue);
+		}
+		if (livePos) {
+			delugeDealloc(livePos);
+		}
 		return;
 	}
 	int32_t count = 0;
-	walkSong(
-	    [&](TimelineCounter*, ModControllable*, ParamManager*, NoteRow*, int32_t, MorphTarget, int32_t, int32_t value) {
+	walkMapped(
+	    [this](MorphOwnerKey const& key, int32_t size) -> int32_t {
+		    int32_t o = findOwner(key, size);
+		    return (o >= 0) ? owners[o].start : -1;
+	    },
+	    [](MorphOwnerKey const&, int32_t) {},
+	    [&](int32_t pos, int32_t value) {
 		    if (count < capacity) {
-			    now[count] = value;
+			    liveValue[count] = value;
+			    livePos[count] = pos;
 		    }
 		    count++;
 	    });
 	if (count != capacity) {
-		delugeDealloc(now);
+		delugeDealloc(liveValue);
+		delugeDealloc(livePos);
 		return;
 	}
 
@@ -961,14 +1467,12 @@ void Morph::writeToFile(Serializer& writer) {
 		if (!slots[s].used) {
 			continue;
 		}
-		// Two forward passes: count, then fill an exact-size buffer.
+		// Two passes: count, then fill an exact-size buffer.
 		int32_t n = 0;
-		{
-			SlotReader reader{&slots[s], baseline};
-			for (int32_t i = 0; i < count; i++) {
-				if (reader.at(i) != now[i]) {
-					n++;
-				}
+		for (int32_t i = 0; i < count; i++) {
+			int32_t v;
+			if (slotValue(slots[s], livePos[i], v) && v != liveValue[i]) {
+				n++;
 			}
 		}
 		if (n > kMaxSavedEntries) {
@@ -976,16 +1480,14 @@ void Morph::writeToFile(Serializer& writer) {
 		}
 		MorphSlotEntry* entries = nullptr;
 		if (n > 0) {
-			entries =
-			    static_cast<MorphSlotEntry*>(GeneralMemoryAllocator::get().allocLowSpeed(n * sizeof(MorphSlotEntry)));
+			entries = static_cast<MorphSlotEntry*>(allocator.allocLowSpeed(n * sizeof(MorphSlotEntry)));
 			if (!entries) {
 				continue;
 			}
-			SlotReader reader{&slots[s], baseline};
 			int32_t e = 0;
 			for (int32_t i = 0; i < count && e < n; i++) {
-				int32_t v = reader.at(i);
-				if (v != now[i]) {
+				int32_t v;
+				if (slotValue(slots[s], livePos[i], v) && v != liveValue[i]) {
 					entries[e].index = i;
 					entries[e].value = v;
 					e++;
@@ -1010,7 +1512,8 @@ void Morph::writeToFile(Serializer& writer) {
 		writer.closeTag(true);
 	}
 	writer.writeArrayEnding("morphBank");
-	delugeDealloc(now);
+	delugeDealloc(liveValue);
+	delugeDealloc(livePos);
 }
 
 void Morph::discardPending() {
@@ -1118,21 +1621,46 @@ void Morph::adoptPending() {
 		showResult("BANK RESET  song changed");
 		return;
 	}
-	auto* walkNow = static_cast<int32_t*>(GeneralMemoryAllocator::get().allocLowSpeed(capacity * sizeof(int32_t)));
-	if (!walkNow) {
+	auto& allocator = GeneralMemoryAllocator::get();
+	const int32_t liveOwners = countOwnerRecords();
+	auto* walkNow = static_cast<int32_t*>(allocator.allocLowSpeed(capacity * sizeof(int32_t)));
+	auto* newOwners =
+	    static_cast<MorphOwner*>(allocator.allocLowSpeed((liveOwners > 0 ? liveOwners : 1) * sizeof(MorphOwner)));
+	auto* order = static_cast<int32_t*>(allocator.allocLowSpeed((liveOwners > 0 ? liveOwners : 1) * sizeof(int32_t)));
+	auto freeTemps = [&]() {
+		for (void* p : {static_cast<void*>(walkNow), static_cast<void*>(newOwners), static_cast<void*>(order)}) {
+			if (p) {
+				delugeDealloc(p);
+			}
+		}
+	};
+	if (!walkNow || !newOwners || !order) {
+		freeTemps();
 		discardPending();
 		return;
 	}
+	// The loaded song in file order: positions here are the positions the slots were saved against.
+	// Every owner is new to the (empty) table, so this also builds the owner table.
 	int32_t count = 0;
-	walkSong(
-	    [&](TimelineCounter*, ModControllable*, ParamManager*, NoteRow*, int32_t, MorphTarget, int32_t, int32_t value) {
-		    if (count < capacity) {
-			    walkNow[count] = value;
-		    }
-		    count++;
-	    });
-	if (count != capacity) {
-		delugeDealloc(walkNow);
+	int32_t numNewOwners = 0;
+	bool shapeOk = true;
+	walkMapped([](MorphOwnerKey const&, int32_t) -> int32_t { return -1; },
+	           [&](MorphOwnerKey const& key, int32_t size) {
+		           if (numNewOwners < liveOwners) {
+			           newOwners[numNewOwners++] = MorphOwner{key, count, size};
+		           }
+		           else {
+			           shapeOk = false;
+		           }
+	           },
+	           [&](int32_t, int32_t value) {
+		           if (count < capacity) {
+			           walkNow[count] = value;
+		           }
+		           count++;
+	           });
+	if (count != capacity || !shapeOk) {
+		freeTemps();
 		discardPending();
 		return;
 	}
@@ -1141,11 +1669,16 @@ void Morph::adoptPending() {
 	clear();
 	baseline = walkNow;
 	baselineCount = count;
+	owners = newOwners;
+	numOwners = numNewOwners;
+	ownerOrder = order;
+	rebuildOwnerOrder();
 	numSlotsUsed = 0;
 	for (int32_t s = 0; s < kMorphNumSlots; s++) {
 		slots[s] = pendingSlots[s];
 		pendingSlots[s] = MorphSlot{}; // ownership moved, do not free
 		if (slots[s].used) {
+			slots[s].known = count;
 			numSlotsUsed++;
 		}
 	}
@@ -1177,18 +1710,19 @@ void Morph::adoptPending() {
 	if (a < 0 || b < 0 || a == b || a >= kMorphNumSlots || b >= kMorphNumSlots || !slots[a].used || !slots[b].used) {
 		return;
 	}
-	auto* newDeltas =
-	    static_cast<MorphDelta*>(GeneralMemoryAllocator::get().allocLowSpeed(kMaxDeltas * sizeof(MorphDelta)));
+	auto* newDeltas = static_cast<MorphDelta*>(allocator.allocLowSpeed(kMaxDeltas * sizeof(MorphDelta)));
 	if (!newDeltas) {
 		return;
 	}
-	SlotReader readA{&slots[a], baseline};
-	SlotReader readB{&slots[b], baseline};
+	SlotCursor readA{&slots[a], baseline};
+	SlotCursor readB{&slots[b], baseline};
 	int32_t found = 0;
 	for (int32_t i = 0; i < count; i++) {
-		int32_t va = readA.at(i);
-		int32_t vb = readB.at(i);
-		if (va != vb) {
+		int32_t va;
+		int32_t vb;
+		const bool haveA = readA.at(i, va);
+		const bool haveB = readB.at(i, vb);
+		if (haveA && haveB && va != vb) {
 			if (found >= kMaxDeltas) {
 				found = -1;
 				break;
@@ -1202,7 +1736,9 @@ void Morph::adoptPending() {
 	}
 	deltas = newDeltas;
 	numDeltas = found;
-	deltaWalkCount = count;
+	if (!buildGroups()) {
+		return;
+	}
 	endSlotA = a;
 	endSlotB = b;
 	endAIsOld = false;
@@ -1212,3 +1748,5 @@ void Morph::adoptPending() {
 		everApplied = true;
 	}
 }
+
+#pragma GCC pop_options

@@ -34,6 +34,8 @@
 #include "hid/matrix/matrix_driver.h"
 #include "io/midi/device_specific/specific_midi_device.h"
 #include "io/midi/midi_engine.h"
+#include "io/midi/midi_follow.h"
+#include "model/instrument/elixir_roll.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/audio_clip.h"
@@ -56,13 +58,13 @@
 #include "modulation/midi_fx/chord_source.h"
 #include "modulation/midi_fx/spice.h"
 #include "modulation/morph.h"
+#include "model/song/track_link.h"
 #include "modulation/patch/patch_cable_set.h"
 #include "playback/mode/arrangement.h"
 #include "playback/mode/session.h"
 #include "playback/playback_handler.h"
 #include "processing/audio_output.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/engines/cv_audio_stream.h"
 #include "processing/engines/cv_engine.h"
 #include "processing/engines/usb_audio_stream.h"
 #include "processing/sound/sound_instrument.h"
@@ -1286,6 +1288,9 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("inputTickMagnitude", getInputTickMagnitude());
 	writer.writeAttribute("swingAmount", swingAmount);
 	writer.writeAbsoluteSyncLevelToFile(this, "swingInterval", (SyncLevel)swingInterval, true);
+	if (midiClockOutOffsetMs != 0) { // Rudement: only written when set, so other songs stay as stock writes them
+		writer.writeAttribute("clockOutOffsetMs", midiClockOutOffsetMs);
+	}
 
 	if (tripletsOn) {
 		writer.writeAttribute("tripletsLevel", tripletsLevel);
@@ -1777,6 +1782,12 @@ unknownTag:
 			else if (!strcmp(tagName, "rootNote")) {
 				key.rootNote = reader.readTagOrAttributeValueInt();
 				reader.exitTag("rootNote");
+			}
+
+			else if (!strcmp(tagName, "clockOutOffsetMs")) {
+				int32_t v = reader.readTagOrAttributeValueInt();
+				midiClockOutOffsetMs = (int8_t)std::clamp<int32_t>(v, -99, 99);
+				reader.exitTag("clockOutOffsetMs");
 			}
 
 			else if (!strcmp(tagName, "swingAmount")) {
@@ -2598,6 +2609,34 @@ void Song::deleteSoundsWhichWontSound() {
 	deleteAllBackedUpParamManagersWithClips();
 }
 
+void Song::renderTail(std::span<StereoSample> outputBuffer, int32_t* reverbBuffer) {
+	int32_t volumePostFX =
+	    getFinalParameterValueVolume(
+	        134217728,
+	        cableToLinearParamShortcut(paramManager.getUnpatchedParamSet()->getValue(params::UNPATCHED_VOLUME)))
+	    >> kSongVolumeAdjustmentShift;
+
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStack* modelStack = setupModelStackWithSong(modelStackMemory, this);
+
+	for (Output* output = firstOutput; output; output = output->next) {
+		if (!output->inValidState) {
+			continue;
+		}
+		// MIDI and CV tracks would send things; only tracks that make sound here.
+		if (output->type != OutputType::SYNTH && output->type != OutputType::KIT
+		    && output->type != OutputType::AUDIO) {
+			continue;
+		}
+		if (output->getActiveClip() == nullptr) {
+			continue;
+		}
+		// Limit delay feedback as for a stopped clip, so an infinite-feedback delay still dies away.
+		// Clip not active: no automation is advanced.
+		output->renderOutput(modelStack, outputBuffer, reverbBuffer, volumePostFX >> 1, 0, true, false);
+	}
+}
+
 void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuffer, int32_t sideChainHitPending) {
 
 	// int32_t volumePostFX = getParamNeutralValue(params::GLOBAL_VOLUME_POST_FX);
@@ -2613,16 +2652,6 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStack* modelStack = setupModelStackWithSong(modelStackMemory, this);
 
-	// AUX MASTER, once per window and before the loop -- it is the song's own level, so it does
-	// not belong inside a per-Output pass, and this keeps the read out of the interrupts-disabled
-	// window below. Reading it here rather than in the pump also puts it somewhere `this` is
-	// certainly the song being rendered.
-	if (cvOutputsAvailable()) {
-		UnpatchedParamSet* const songUnpatched = paramManager.getUnpatchedParamSet();
-		cvSetMasterFromParams(songUnpatched->getValue(params::UNPATCHED_CV1_MASTER),
-		                      songUnpatched->getValue(params::UNPATCHED_CV2_MASTER));
-	}
-
 	AudioEngine::logAction("Start output render");
 	using deluge::processing::engines::USBAudioStream;
 	const bool captureStems = USBAudioStream::stemsWanted();
@@ -2635,82 +2664,15 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 		    (output->getActiveClip() && isClipActive(output->getActiveClip()->getClipBeingRecordedFrom()));
 		ENTER_CRITICAL_SECTION();
 		if (output->shouldRenderInSong()) {
-			// Routing lives on the Clip, so read it from whichever one is playing.
-			// A track with nothing playing has no routing, and behaves as before.
-			Clip* const routingClip = output->getActiveClip();
-			const uint8_t routing = (routingClip && cvOutputsAvailable()) ? routingClip->cvRouting : ClipRoute::DEFAULT;
-
-			// Send amounts are real params, so they come from the playing Clip's param
-			// manager. For a Kit that store is the kit-wide one -- each Drum keeps its own
-			// copy of every shared param, but the capture below can only isolate a whole
-			// track, so the per-Drum copies are deliberately not the ones read here.
-			//
-			// ONLY SYNTH, KIT AND AUDIO TRACKS HAVE AN UNPATCHED PARAM SET. An earlier comment here
-			// said MIDI and CV tracks reach this line with no unpatched params, and leaned on
-			// containsAnyMainParamCollections() to keep them out. That was wrong:
-			// ParamManager::setupMIDI() puts a MIDIParamCollection in summaries[0] and sets the
-			// expression offset to 1, so a MIDI or CV clip PASSES that test, and
-			// getUnpatchedParamSet() hands back a MIDIParamCollection cast to UnpatchedParamSet.
-			// The send read is then ~2 KB past the end of a small object. MIDIParamCollection is
-			// allocated with allocMaxSpeed, i.e. in on-chip RAM, so when one lands near the top of
-			// that region the read leaves mapped memory: a data abort, hard fault, every render
-			// window. Found 2026-10-05 loading MIDI-heavy songs (FUTURISM 8, ASMBLY THEOS 3) —
-			// claude/sear-bite-load-crash-2026-10-05.md. Worse, the legacy-bits branch below
-			// WRITES through the same pointer, so on a MIDI clip carrying old routing bits it
-			// silently corrupted whatever followed the collection on the heap.
-			const OutputType routingType = output->type;
-			const bool hasUnpatchedParams = routingType == OutputType::SYNTH || routingType == OutputType::KIT
-			                                || routingType == OutputType::AUDIO;
-			int32_t sendGain[2] = {0, 0};
-			if (routingClip != nullptr && hasUnpatchedParams && cvOutputsAvailable()
-			    && routingClip->paramManager.containsAnyMainParamCollections()) {
-				UnpatchedParamSet* const unpatched = routingClip->paramManager.getUnpatchedParamSet();
-
-				// A song written before sends existed expressed routing as bits, which meant
-				// "on, at full". Convert them here, at the first render after load, because
-				// this is the first point at which the param manager is certainly set up --
-				// the attribute and the params are not ordered against each other on load.
-				if (routingClip->cvRoutingLegacyBits != 0) {
-					if (routingClip->cvRoutingLegacyBits & ClipRoute::CV1) {
-						unpatched->params[params::UNPATCHED_CV1_SEND].setCurrentValueBasicForSetup(params::kCvSendFull);
-					}
-					if (routingClip->cvRoutingLegacyBits & ClipRoute::CV2) {
-						unpatched->params[params::UNPATCHED_CV2_SEND].setCurrentValueBasicForSetup(params::kCvSendFull);
-					}
-					routingClip->cvRoutingLegacyBits = 0;
-				}
-
-				sendGain[0] = cvSendParamToGain(unpatched->getValue(params::UNPATCHED_CV1_SEND));
-				// With the pair patched as one stereo destination there is one send, not two:
-				// the sockets carry left and right of the same thing, so one level drives both.
-				sendGain[1] = cvGetStereoSplit() ? sendGain[0]
-				                                 : cvSendParamToGain(unpatched->getValue(params::UNPATCHED_CV2_SEND));
-			}
-
-			// Snapshot the mix before this track renders and take the difference
-			// afterwards. That isolates its contribution without changing how
-			// anything is rendered, and the same difference serves both jobs
-			// below. Failure mode is silence, not a damaged mix.
+			// Snapshot the mix before this track renders and take the difference afterwards. That isolates its
+			// contribution without changing how anything is rendered. Failure mode is silence, not a damaged mix.
 			const uint32_t numSamples = (uint32_t)outputBuffer.size();
-			const uint32_t numMono = numSamples * 2;
-			const bool fitsScratch = numMono <= 512;
-			// A send above zero *is* what "routed to that socket" means now -- there are no
-			// routing toggles any more. The CV bits in `routing` survive only for reading old
-			// song files, and have already been converted above.
-			const bool toCV = (sendGain[0] > 0 || sendGain[1] > 0) && fitsScratch;
-			const bool removeFromMain = !(routing & ClipRoute::MAIN) && fitsScratch;
-			const bool capture = toCV || removeFromMain;
-
 			int32_t* const mixRaw = (int32_t*)outputBuffer.data();
-			if (capture) {
-				memcpy(cvStreamCaptureScratch(), mixRaw, numMono * sizeof(int32_t));
-			}
 
-			// USB audio: the same snapshot-and-difference, for the track's USB channels. Its own snapshot, so it
-			// is taken whether or not the hidden AUX capture above runs.
+			// USB audio: the track's USB channels.
 			const uint16_t route = output->usbRouting;
 			const bool wantsCopy = captureStems && (route & UsbRoute::ANY_USB) != 0;
-			const bool wantsOut = !output->isInMainMix();
+			const bool wantsOut = USBAudioStream::active() && !output->isInMainMix(); // fix #21: ignored with USB Audio Off
 			if (wantsCopy || wantsOut) {
 				USBAudioStream::snapshotBeforeTrack(mixRaw, numSamples);
 			}
@@ -2718,27 +2680,17 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 			                     !isClipActiveNow, isClipActiveNow);
 
 			// Every capture reads the post-render mix, so all of them come before anything is taken back out.
-			if (toCV) {
-				// The difference against the snapshot is taken inside the accumulate loop
-				// rather than in a pass of its own here -- that pass walked every sample
-				// only to hand them straight to a loop that was about to walk them again.
-				cvStreamCapture((uint32_t)routingClip, mixRaw, cvStreamCaptureScratch(), numSamples, sendGain,
-				                routingClip->cvSendGainLast);
-			}
 			if (wantsCopy) {
 				USBAudioStream::captureStem(route, mixRaw, numSamples);
 			}
 
 			// Taking the track back out of the mix it was just added to. Subtracting the contribution and restoring
 			// the snapshot are the same thing -- mix minus (mix minus snapshot) is the snapshot -- so this is a
-			// copy. Both snapshots hold the same pre-render mix, so either restores it. This cannot undo the
+			// copy. This cannot undo the
 			// track's reverb send, written into the shared reverb buffer during renderOutput, so the reverb tail
 			// of a track taken out of the main mix still reaches the main outputs.
 			if (wantsOut) {
 				USBAudioStream::removeTrackFromMix(mixRaw, numSamples);
-			}
-			else if (removeFromMain) {
-				memcpy(mixRaw, cvStreamCaptureScratch(), numMono * sizeof(int32_t));
 			}
 		}
 		EXIT_CRITICAL_SECTION();
@@ -2756,9 +2708,13 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 	}
 	USBAudioStream::mixReturn(outputBuffer.data(), (uint32_t)outputBuffer.size());
 
+	// Song change tails: the previous song ringing out joins here, so it goes through this song's master FX and
+	// volume. Not into a stem export.
+	if (this == currentSong && !stemExport.renderingOffline()) {
+		AudioEngine::mixSongTail(outputBuffer, reverbBuffer);
+	}
+
 	AudioEngine::logAction("done rendering outputs");
-	// The full set of Clips feeding each CV socket is now known for this window.
-	cvStreamRenderComplete();
 
 	// If recording the "MIX", this is the place where we want to grab it - before any master FX or volume applied
 	// Go through each SampleRecorder, feeding them audio
@@ -2797,11 +2753,7 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 
 	if (playbackHandler.isEitherClockActive() && !playbackHandler.ticksLeftInCountIn
 	    && currentPlaybackMode == &arrangement) {
-		const bool result = params::kMaxNumUnpatchedParams > 32
-		                        ? paramManager.getUnpatchedParamSetSummary()->whichParamsAreInterpolating[0]
-		                              || paramManager.getUnpatchedParamSetSummary()->whichParamsAreInterpolating[1]
-		                        : paramManager.getUnpatchedParamSetSummary()->whichParamsAreInterpolating[0];
-		if (result) {
+		if (paramManager.getUnpatchedParamSetSummary()->containsInterpolation()) {
 			ModelStackWithThreeMainThings* modelStackWithThreeMainThings = addToModelStack(modelStack);
 			paramManager.tickSamples(outputBuffer.size(), modelStackWithThreeMainThings);
 		}
@@ -3422,6 +3374,14 @@ void Song::setTempoFromParams(int32_t magnitude, int8_t whichValue, bool shouldL
 }
 
 void Song::deleteClipObject(Clip* clip, bool songBeingDestroyedToo, InstrumentRemoval instrumentRemovalInstruction) {
+	// Every Clip that gets freed comes through here (convert to audio via swapClips(), dropped pending overdubs,
+	// arranger deletes, song teardown...), so this is the one place MIDI Follow is told to forget it: its grid lock
+	// and its per-note Clip pointers are only ever compared or followed, never owned (fix #7, review 6.1).
+	midiFollow.removeClip(clip);
+	// Same for a Kit Repeat / Elixir roll held on this clip's stutter knob (fix #8, reviews 11.3 / 13.2).
+	deluge::elixir_roll::forgetClip(clip);
+	morph.forget(clip); // fix #17: a new clip at this address must not inherit this one's Morph values
+	deluge::model::track_link::forgetClip(clip); // fix #27: Track Edit's knobs/menu must not be left on it
 
 	if (!songBeingDestroyedToo) {
 		// Callers must remove any ClipInstances referencing this Clip first, or the arrangement is left pointing at
@@ -3599,6 +3559,8 @@ int32_t Song::removeOutputFromMainList(
     bool stopAnyAuditioningFirst // Usually true, but if deleting while loading a Song due to invalid data, we don't
                                  // want this, and it'd cause an error.
 ) {
+	deluge::model::track_link::forgetOutput(output); // fix #27: it may be Track Edit's picked track
+
 	bool wasSoloing = output->soloingInArrangementMode;
 	bool seenAnyOtherSoloing = false;
 
@@ -3853,6 +3815,8 @@ void Song::retargetRecordingFromReferences(Output* oldOutput, Output* newOutput)
 }
 
 void Song::deleteOutput(Output* output) {
+	deluge::elixir_roll::forgetOutput(output); // fix #8: a held roll on this kit ends before the kit goes
+	morph.forget(output);                      // fix #17: same for Morph's bank
 	clearRecordingFromReferencesTo(output);
 	for (int y = 0; y < 8; y++) {
 		auto& m = sessionMacros[y];
@@ -3871,6 +3835,8 @@ void Song::moveInstrumentToHibernationList(Instrument* instrument) {
 
 	// Hibernated instruments stay allocated but leave the active output list, so audio tracks must stop targeting them.
 	clearRecordingFromReferencesTo(instrument);
+	// Fix #8: so must a held stutter-knob roll (a kit preset change while rolling). Ends it while the kit still plays.
+	deluge::elixir_roll::forgetOutput(instrument);
 
 	removeOutputFromMainList(instrument);
 
@@ -5711,6 +5677,11 @@ lookAtNextOne:
 
 // Please stop the Clip from soloing before calling this
 void Song::removeSessionClipLowLevel(Clip* clip, int32_t clipIndex) {
+	// Fix #29: a Kit Repeat / Elixir roll held on this clip ends now, while the clip is still in the song - its
+	// note-off only goes out if it is (elixir_roll stillThere()). Later, from deleteClipObject(), it would not.
+	deluge::elixir_roll::forgetClip(clip);
+	// Fix #27: Track Edit's gold knobs (or its menu) may be on this clip. Let go of it while it still exists.
+	deluge::model::track_link::forgetClip(clip);
 
 	if (playbackHandler.isEitherClockActive() && currentPlaybackMode == &session && clip->activeIfNoSolo) {
 		clip->expectNoFurtherTicks(this);

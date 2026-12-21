@@ -1,0 +1,4 @@
+#ifndef INC_SOUNDENGINE_FXBUS_H_
+#define INC_SOUNDENGINE_FXBUS_H_
+#define USE_REVERB 0
+#endif

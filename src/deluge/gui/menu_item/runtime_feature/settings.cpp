@@ -20,7 +20,11 @@
 #include "emulated_display.h"
 #include "hid/display/display.h"
 #include "hid/display/oled_canvas/canvas.h"
+#include "hid/display/visualizer.h"
 #include "io/midi/midi_follow.h"
+#include "gui/menu_item/toggle.h"
+#include "processing/engines/usb_audio_stream.h"
+#include "storage/flash_storage.h"
 #include "setting.h"
 #include "shift_is_sticky.h"
 #include <array>
@@ -53,6 +57,24 @@ class OledOnlySetting : public Setting {
 public:
 	using Setting::Setting;
 	bool isRelevant(ModControllableAudio*, int32_t) const override { return display->haveOLED(); }
+};
+
+// The Visualizer mode. Picking one here always wins over a SYNTH / KIT / MIDI / CV hotkey choice (which
+// would otherwise keep overriding it), and OFF also drops SHIFT + LEVEL and the CV mode memory, so the
+// Visualizer comes back clean when it is turned on again.
+class VisualizerSetting final : public OledOnlySetting {
+public:
+	using OledOnlySetting::OledOnlySetting;
+	void writeCurrentValue() override {
+		OledOnlySetting::writeCurrentValue();
+		if (runtimeFeatureSettings.get(RuntimeFeatureSettingType::Visualizer)
+		    == RuntimeFeatureStateVisualizer::VisualizerOff) {
+			hid::display::Visualizer::resetSessionMode();
+		}
+		else {
+			hid::display::Visualizer::clearSessionMode();
+		}
+	}
 };
 
 // The RoundedCorners toggle additionally pushes its value into the Canvas drawing flag,
@@ -98,6 +120,22 @@ public:
 	bool isRelevant(ModControllableAudio*, int32_t) const override { return false; }
 };
 
+// USB Audio (fix #21). Not a RuntimeFeatureSetting: the card's settings file is read after USB has started, and the
+// USB layout has to be picked before that, so the value lives in flash (byte 230) and is saved with the other
+// settings when the menu closes. It takes effect at the next power-on; the popup says so whenever the saved value
+// differs from what the Deluge is running.
+class UsbAudioToggle final : public Toggle {
+public:
+	using Toggle::Toggle;
+	void readCurrentValue() override { this->setValue(FlashStorage::usbAudioEnabled); }
+	void writeCurrentValue() override {
+		FlashStorage::usbAudioEnabled = this->getValue();
+		if (FlashStorage::usbAudioEnabled != processing::engines::USBAudioStream::active()) {
+			display->displayPopup(l10n::get(l10n::String::STRING_FOR_RESTART_TO_APPLY));
+		}
+	}
+};
+
 // Generic menu item instances
 SettingToggle menuDrumRandomizer(RuntimeFeatureSettingType::DrumRandomizer);
 SettingToggle menuFineTempo(RuntimeFeatureSettingType::FineTempoKnob);
@@ -128,6 +166,7 @@ Setting menuShortcutOverlay(RuntimeFeatureSettingType::ShortcutOverlay);
 SettingToggle menuKitSplit(RuntimeFeatureSettingType::KitSplit);
 SettingToggle menuFourBandEq(RuntimeFeatureSettingType::FourBandEq);
 SettingToggle menuEnablePlaitsEngine(RuntimeFeatureSettingType::EnablePlaitsEngine);
+SettingToggle menuEnableElixirDrums(RuntimeFeatureSettingType::EnableElixirDrums);
 SettingToggle menuEnableCloudsFX(RuntimeFeatureSettingType::EnableCloudsFX);
 SettingToggle menuEnableGristleizer(RuntimeFeatureSettingType::EnableGristleizer);
 SettingToggle menuEnableSear(RuntimeFeatureSettingType::EnableSear);
@@ -135,37 +174,60 @@ SettingToggle menuKeyboardNotePreview(RuntimeFeatureSettingType::KeyboardNotePre
 SettingToggle menuSceneCapture(RuntimeFeatureSettingType::SceneCapture);
 SettingToggle menuGridColumnReorder(RuntimeFeatureSettingType::GridColumnReorder);
 SettingToggle menuRetrospectiveCapture(RuntimeFeatureSettingType::RetrospectiveCapture);
-HiddenSettingToggle menuEnableAuxSends(RuntimeFeatureSettingType::EnableAuxSends); // withheld 2026-10-22
-HiddenSettingToggle menuAuxSelectPulse(RuntimeFeatureSettingType::AuxSelectPulse); // withheld 2026-10-22
 SettingToggle menuTempHold(RuntimeFeatureSettingType::TempHold);
 TempHoldTailsToggle menuTempHoldTails(RuntimeFeatureSettingType::TempHoldTails);
 SettingToggle menuMidiFx(RuntimeFeatureSettingType::MidiFx);
 SettingToggle menuHarmonize(RuntimeFeatureSettingType::Harmonize);
 SettingToggle menuStrum(RuntimeFeatureSettingType::Strum);
 SettingToggle menuDelayFilters(RuntimeFeatureSettingType::DelayFilters);
-OledOnlySetting menuVisualizer(RuntimeFeatureSettingType::Visualizer);
+VisualizerSetting menuVisualizer(RuntimeFeatureSettingType::Visualizer);
 VisualizerPriorityToggle menuVisualizerPriority(RuntimeFeatureSettingType::VisualizerPriority);
 HiddenSettingToggle menuHoldLoopPad(RuntimeFeatureSettingType::HoldLoopPad); // withheld 2026-10-25: Hold to Loop
 SettingToggle menuLoopRemix(RuntimeFeatureSettingType::LoopRemix);
 MidiFollowGridLockToggle menuMidiFollowGridLock(RuntimeFeatureSettingType::MidiFollowGridLock);
 SettingToggle menuReverbFilterHz(RuntimeFeatureSettingType::ReverbFilterHz);
 SettingToggle menuGroove(RuntimeFeatureSettingType::Groove);
+SettingToggle menuKitRepeat(RuntimeFeatureSettingType::KitRepeat);
+SettingToggle menuElixirAeFree(RuntimeFeatureSettingType::ElixirAeFree);
+SettingToggle menuKnobLayer(RuntimeFeatureSettingType::KnobLayer);
+SettingToggle menuMidiRowKnobs(RuntimeFeatureSettingType::MidiRowKnobs);
+Setting menuSongTails(RuntimeFeatureSettingType::SongTails);
+SettingToggle menuHarmonicLayout(RuntimeFeatureSettingType::HarmonicLayout);
+SettingToggle menuChordNames(RuntimeFeatureSettingType::ChordNames);
+SettingToggle menuKitRowSolo(RuntimeFeatureSettingType::KitRowSolo);
+SettingToggle menuAlteredNoteShading(RuntimeFeatureSettingType::AlteredNoteShading);
+SettingToggle menuTrackEdit(RuntimeFeatureSettingType::TrackEdit);
+UsbAudioToggle menuUsbAudio{l10n::String::STRING_FOR_USB_AUDIO, l10n::String::STRING_FOR_USB_AUDIO};
 
 // The fork's own additions, gathered into one folder so the Community Features list stays short.
-std::array<MenuItem*, 23> rudementUpgradesEntries{
-    &menuKitSplit,        &menuFourBandEq,       &menuEnablePlaitsEngine, &menuEnableCloudsFX,
-    &menuEnableGristleizer, &menuEnableSear,     &menuSceneCapture,       &menuGridColumnReorder,
-    &menuEnableAuxSends,  &menuAuxSelectPulse,   &menuTempHold,           &menuTempHoldTails,
-    &menuMidiFx,          &menuHarmonize,        &menuStrum,              &menuDelayFilters,
-    &menuVisualizer,      &menuVisualizerPriority, &menuHoldLoopPad,      &menuLoopRemix,
-    &menuMidiFollowGridLock, &menuReverbFilterHz, &menuGroove};
+std::array<MenuItem*, 34> rudementUpgradesEntries{&menuKitSplit,           &menuFourBandEq,
+                                                  &menuEnablePlaitsEngine, &menuEnableElixirDrums,
+                                                  &menuEnableCloudsFX,     &menuEnableGristleizer,
+                                                  &menuEnableSear,         &menuSceneCapture,
+                                                  &menuGridColumnReorder,  &menuTempHold,
+                                                  &menuTempHoldTails,      &menuMidiFx,
+                                                  &menuHarmonize,          &menuStrum,
+                                                  &menuDelayFilters,       &menuVisualizer,
+                                                  &menuVisualizerPriority, &menuHoldLoopPad,
+                                                  &menuLoopRemix,          &menuMidiFollowGridLock,
+                                                  &menuReverbFilterHz,     &menuGroove,
+                                                  &menuKitRepeat,          &menuElixirAeFree,
+                                                  &menuKnobLayer,          &menuMidiRowKnobs,
+                                                  &menuSongTails,          &menuKeyboardNotePreview,
+                                                  &menuHarmonicLayout,     &menuChordNames,
+                                                  &menuTrackEdit,
+                                                  &menuAlteredNoteShading,
+                                                  &menuKitRowSolo,
+                                                  &menuUsbAudio};
 Submenu menuRudementUpgrades{l10n::String::STRING_FOR_RUDEMENT_UPGRADES, rudementUpgradesEntries};
 
 // One entry per enum value, and the size comes FROM the enum - so adding a
 // RuntimeFeatureSettingType without adding its pointer here leaves a null at the end of the
 // array, and scrolling onto it is a hard fault rather than a missing menu line. If you add a
 // feature toggle, you add it in three places: the enum, SetupOnOffSetting, and this list.
-// The twenty-three entries in the Rudement upgrades folder above are counted by kNonTopLevelSettings (settings.h):
+// The thirty setting entries in the Rudement upgrades folder above (plus USB Audio, which is not a
+// RuntimeFeatureSetting; less one, for the folder's own line here) are
+// counted by kNonTopLevelSettings (settings.h):
 // moving a toggle in or out of the folder means changing that constant too.
 std::array<MenuItem*, RuntimeFeatureSettingType::MaxElement - kNonTopLevelSettings> subMenuEntries{
     &menuDrumRandomizer,
@@ -195,7 +257,6 @@ std::array<MenuItem*, RuntimeFeatureSettingType::MaxElement - kNonTopLevelSettin
     &menuTrimFromStartOfAudioClip,
     &menuShowBatteryLevel,
     &menuShortcutOverlay,
-    &menuKeyboardNotePreview,
     &menuRudementUpgrades};
 
 Settings::Settings(l10n::String name, l10n::String title) : menu_item::Submenu(name, title, subMenuEntries) {

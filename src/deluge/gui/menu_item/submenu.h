@@ -62,6 +62,8 @@ public:
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override;
 	bool isSubmenu() override { return true; }
 	virtual bool focusChild(const MenuItem* child);
+	/// Knob Layer: the index-th setting this menu shows (relevant, and not itself a menu). nullptr if none.
+	virtual MenuItem* knobLayerItem(int32_t index);
 	void updatePadLights() override;
 	MenuItem* patchingSourceShortcutPress(PatchSource s, bool previousPressStillActive = false) override;
 	[[nodiscard]] PatchingSourceShortcutTarget

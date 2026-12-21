@@ -21,6 +21,19 @@ void Submenu::beginSession(MenuItem* navigatedBackwardFrom) {
 	}
 }
 
+MenuItem* Submenu::knobLayerItem(int32_t index) {
+	for (MenuItem* item : items) {
+		if (item->isSubmenu() || !isItemRelevant(item)) {
+			continue;
+		}
+		if (index == 0) {
+			return item;
+		}
+		index--;
+	}
+	return nullptr;
+}
+
 bool Submenu::focusChild(const MenuItem* child) {
 	if (child != nullptr) {
 		// if the specific child is passed, try to find it among the items

@@ -19,6 +19,7 @@
 #include "arm_neon_shim.h"
 #include "definitions_cxx.hpp"
 #include "dsp/dx/engine.h"
+#include "dsp/elixir_adapter.h"
 #include "dsp/filter/filter_set.h"
 #include "dsp/oscillators/sine_osc.h"
 #include "dsp/plaits_adapter.h"
@@ -109,6 +110,15 @@ void Voice::unassignStuff(bool deletingSong) {
 uint32_t lastSoundOrder = 0;
 
 // Returns false if fail and we need to unassign again
+/// Elixir Drums' gold-knob values, as stored (see dsp::elixir::applyKnobValues). Also used by the kit's
+/// LXR FX modulation (kit.cpp).
+void elixirKnobValues(ParamManager* paramManager, int32_t* out) {
+	UnpatchedParamSet* set = paramManager->getUnpatchedParamSet();
+	for (int32_t k = 0; k < 6; k++) {
+		out[k] = set->getValue(params::UNPATCHED_SOUND_ELIXIR_ATTACK + k);
+	}
+}
+
 bool Voice::noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBeforeArpeggiation,
                    int32_t newNoteCodeAfterArpeggiation, uint8_t velocity, uint32_t newSampleSyncLength,
                    int32_t ticksLate, uint32_t samplesLate, bool resetEnvelopes, int32_t newFromMIDIChannel,
@@ -307,9 +317,13 @@ activenessDetermined:
 			// Check that we already marked this unison-part-source as active. Among other things, this ensures that if
 			// the osc is set to SAMPLE, there actually is a sample loaded.
 			if (unisonParts[u].sources[s].active) {
-				bool success =
-				    unisonParts[u].sources[s].noteOn(this, source, &guides[s], samplesLate, sound.oscRetriggerPhase[s],
-				                                     resetEnvelopes, sound.synthMode, velocity);
+				int32_t elixirKnobs[6];
+				if (oscType == OscType::ELIXIR) {
+					elixirKnobValues(modelStack->paramManager, elixirKnobs);
+				}
+				bool success = unisonParts[u].sources[s].noteOn(
+				    this, source, &guides[s], samplesLate, sound.oscRetriggerPhase[s], resetEnvelopes, sound.synthMode,
+				    velocity, oscType == OscType::ELIXIR ? elixirKnobs : nullptr);
 				if (!success) [[unlikely]] {
 					return false; // This shouldn't really ever happen I don't think really...
 				}
@@ -752,6 +766,7 @@ uint32_t Voice::getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::para
 			if (e == 0 && overrideAmplitudeEnvelopeReleaseRate) {
 				release = overrideAmplitudeEnvelopeReleaseRate;
 			}
+			envelopes[e].shape = sound.envelopeShape[e]; // live, so turning Shape is heard mid-note
 			sourceValues[util::to_underlying(PatchSource::ENVELOPE_0) + e] =
 			    envelopes[e].render(numSamples, paramFinalValues[params::LOCAL_ENV_0_ATTACK + e],
 			                        paramFinalValues[params::LOCAL_ENV_0_DECAY + e],
@@ -1175,8 +1190,19 @@ skipAutoRelease: {}
 	}
 	else {
 		// Set up panning
-		doPanning = (AudioEngine::renderInStereo
-		             && shouldDoPanning(paramFinalValues[params::LOCAL_PAN], &amplitudeL, &amplitudeR));
+		int32_t pan = paramFinalValues[params::LOCAL_PAN];
+		// Elixir: the row's pan modulators (e.g. the LXR hats' pan LFOs) swing it from the row's own pan. The
+		// swing is from the voice's last control tick, so it lags by one block at most.
+		if (sound.isElixir()) {
+			if (const deluge::dsp::elixir::Voice* ev = unisonParts[0].sources[0].elixirVoice) {
+				const float swing = ev->panOffset(); // -1..1 of the whole range; the pan param spans 2^32
+				if (swing != 0.f) {
+					const int64_t moved = static_cast<int64_t>(pan) + static_cast<int64_t>(swing * 4294967296.0f);
+					pan = static_cast<int32_t>(std::clamp<int64_t>(moved, INT32_MIN, INT32_MAX));
+				}
+			}
+		}
+		doPanning = (AudioEngine::renderInStereo && shouldDoPanning(pan, &amplitudeL, &amplitudeR));
 	}
 
 	uint32_t sourcesToRenderInStereo = 0;
@@ -1366,7 +1392,8 @@ cantBeDoingOscSyncForFirstOsc:
 
 					// Sine and triangle waves come out bigger in fixed-amplitude rendering (for arbitrary reasons), so
 					// we need to compensate
-					if (oscType == OscType::SAW || oscType == OscType::ANALOG_SAW_2) {
+					if (oscType == OscType::SAW || oscType == OscType::ANALOG_SAW_2 || isExtraOscShape(oscType)) {
+						// (The extra shapes come out at the saw tables' level.)
 						amplitudeForRingMod <<= 1;
 					}
 					else if (oscType == OscType::WAVETABLE) {
@@ -2515,6 +2542,56 @@ dontUseCache: {}
 			}
 
 			// Or regular wave
+		}
+		else if (sound.sources[s].oscType == OscType::ELIXIR) {
+			// Elixir Drums: one LXR-02 drum voice per note. Same mixing convention as Bouls above; see
+			// dsp/elixir_adapter.h.
+			static int32_t elixirBuf[SSI_TX_BUFFER_NUM_SAMPLES] __attribute__((aligned(CACHE_LINE_SIZE)));
+
+			deluge::dsp::elixir::Voice* ev = unisonParts[u].sources[s].elixirVoice;
+			if (ev == nullptr) {
+				goto instantUnassign;
+			}
+
+			{
+				// Decay = OSC 1 pulse width, Tone = OSC 1 wave index (Elixir is source-0-only).
+				auto controls =
+				    deluge::dsp::elixir::controlsFromParams(paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH + s],
+				                                            paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s]);
+				// For a converted kit's LFOs: free-running ones follow the audio clock, synced ones the tempo.
+				controls.clock = AudioEngine::audioSampleTimer;
+				controls.bpm = static_cast<uint16_t>(
+				    std::clamp(currentSong != nullptr ? currentSong->calculateBPM() : 120.f, 1.f, 999.f));
+				{
+					int32_t knobs[6];
+					elixirKnobValues(paramManager, knobs);
+					deluge::dsp::elixir::applyKnobValues(controls, knobs);
+				}
+				const bool stillPlaying = deluge::dsp::elixir::renderForDeluge(
+				    *ev, elixirBuf, numSamples, phaseIncrement, sound.sources[s].elixirPatch, controls);
+
+				int32_t sourceAmplitudeNow = sourceAmplitude;
+				if (stereoUnison) {
+					for (int i = 0; i < numSamples; i++) {
+						sourceAmplitudeNow += amplitudeIncrement;
+						int amplified = multiply_32x32_rshift32(elixirBuf[i], sourceAmplitudeNow) << 6;
+						oscBuffer[(i << 1)] += multiply_32x32_rshift32(amplified, amplitudeL) << 2;
+						oscBuffer[(i << 1) + 1] += multiply_32x32_rshift32(amplified, amplitudeR) << 2;
+					}
+				}
+				else {
+					for (int i = 0; i < numSamples; i++) {
+						sourceAmplitudeNow += amplitudeIncrement;
+						oscBuffer[i] += multiply_32x32_rshift32(elixirBuf[i], sourceAmplitudeNow) << 6;
+					}
+				}
+
+				// The amp envelope has run out: free the voice now, as a one-shot sample does when
+				// it reaches its end. (The remainder of this buffer was already rendered as silence.)
+				if (!stillPlaying) {
+					goto instantUnassign;
+				}
+			}
 		}
 		else [[likely]] {
 			uint32_t oscSyncPosThisUnison;

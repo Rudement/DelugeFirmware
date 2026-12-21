@@ -103,7 +103,7 @@ bool ClearSong::acceptCurrentOption() {
 	preLoadedSong->ensureAtLeastOneSessionClip(); // Will load a synth preset from SD card
 
 	playbackHandler.doSongSwap(playbackHandler.isEitherClockActive());
-	if (toDelete) {
+	if (toDelete && !AudioEngine::songTailTakesOwnership(toDelete)) {
 		void* toDealloc = dynamic_cast<void*>(toDelete);
 		toDelete->~Song();
 		delugeDealloc(toDealloc);

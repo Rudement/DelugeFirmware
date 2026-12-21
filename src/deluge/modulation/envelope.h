@@ -35,6 +35,13 @@ public:
 	uint32_t timeEnteredState;
 	bool ignoredNoteOff;
 	uint32_t fastReleaseIncrement{1024};
+	/// Rudement (from the LXR-02 envelope): curve, -50..+50. 0 = the stock Deluge curves, exactly.
+	/// + = snappier (faster rise, faster initial fall), - = rounder/held (slow start, fast end).
+	int8_t shape{0};
+	/// Rudement (from the LXR-02 clap envelope): number of short bursts before the real decay.
+	/// Each burst falls from full at the attack rate. 0 = off.
+	uint8_t repeat{0};
+	uint8_t repeatsLeft{0};
 	/// `sustain` is the level the smoothed sustain starts from
 	int32_t noteOn(bool directlyToDecay, int32_t sustain);
 	int32_t noteOn(uint8_t envelopeIndex, Sound* sound, Voice* voice);

@@ -16,9 +16,12 @@
  */
 
 #include "processing/sound/sound.h"
+#include "model/clip/clip.h"
 #include "definitions_cxx.hpp"
 #include "dsp/dx/engine.h"
+#include "dsp/elixir_adapter.h"
 #include "gui/l10n/l10n.h"
+#include "gui/menu_item/elixir/filter_cycle.h"
 #include "gui/ui/root_ui.h"
 #include "gui/ui/sound_editor.h"
 #include "gui/views/view.h"
@@ -32,6 +35,7 @@
 #include "model/action/action.h"
 #include "model/action/action_logger.h"
 #include "model/clip/instrument_clip.h"
+#include "model/instrument/elixir_roll.h"
 #include "model/instrument/kit.h"
 #include "model/model_stack.h"
 #include "model/sample/sample.h"
@@ -51,6 +55,7 @@
 #include "modulation/patch/patcher.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/sound/sound_drum.h"
 #include "processing/sound/sound_instrument.h"
 #include "storage/audio/audio_file_manager.h"
 #include "storage/flash_storage.h"
@@ -82,6 +87,91 @@ constexpr Patcher::Config kPatcherConfigForSound = {
     .endParams = params::kNumParams,
     .globality = GLOBALITY_GLOBAL,
 };
+
+// MIDI-out note-offs (review 12.4). A sound's MIDI-out note-off is worked out again when it's sent: note from the row's
+// NOTE, channel from SOUND > MIDI > CHANNEL. If either changed while the note was on, the note-off went somewhere the
+// note-on hadn't, and the note-on was left hanging on the hardware synth. So every note-on that will get a note-off later is written down here with how it actually went out, and
+// its note-off goes out exactly the same way. Keyed by the sound's ledger slot (its address is fixed for the Sound's
+// life and its out-of-line destructor forgets the entries), so Sound's layout doesn't change. A note not found here
+// (table full, or sent before this build) is worked out the old way.
+namespace {
+struct MidiOutSent {
+	void const* owner; ///< &Sound::midiOutLedger_, nullptr = free
+	int16_t code;      ///< post-arp note code, before outputMidiNoteFor()
+	uint8_t note;      ///< the note that went out
+	uint8_t channel;   ///< the channel it went out on
+	uint32_t order;    ///< when it was written down; a note-off takes the newest match
+};
+constexpr size_t kMaxMidiOutSent = 256;
+PLACE_SDRAM_BSS MidiOutSent midiOutSent[kMaxMidiOutSent];
+size_t midiOutSentUsed = 0;   ///< entries at and past this are free
+size_t midiOutSentCursor = 0; ///< next to overwrite when the table is full
+uint32_t midiOutSentOrder = 0;
+
+void midiOutSentTrim() {
+	while (midiOutSentUsed > 0 && midiOutSent[midiOutSentUsed - 1].owner == nullptr) {
+		midiOutSentUsed--;
+	}
+}
+
+void midiOutSentRecord(void const* owner, int32_t code, int32_t note, int32_t channel) {
+	MidiOutSent entry{owner, static_cast<int16_t>(code), static_cast<uint8_t>(note), static_cast<uint8_t>(channel),
+	                  ++midiOutSentOrder};
+	// The same note-on again (a retrigger): one entry is enough, it's still one note-off on the far end
+	for (size_t i = 0; i < midiOutSentUsed; i++) {
+		MidiOutSent& e = midiOutSent[i];
+		if (e.owner == owner && e.code == entry.code && e.note == entry.note && e.channel == entry.channel) {
+			e.order = entry.order;
+			return;
+		}
+	}
+	for (size_t i = 0; i < midiOutSentUsed; i++) {
+		if (midiOutSent[i].owner == nullptr) {
+			midiOutSent[i] = entry;
+			return;
+		}
+	}
+	if (midiOutSentUsed < kMaxMidiOutSent) {
+		midiOutSent[midiOutSentUsed++] = entry;
+		return;
+	}
+	// Full: notes that never got their note-off (voices killed outright) are what fill it, so the oldest slot goes
+	midiOutSent[midiOutSentCursor] = entry;
+	midiOutSentCursor = (midiOutSentCursor + 1) % kMaxMidiOutSent;
+}
+
+/// Finds and removes owner's newest entry matching. Returns false if there's none.
+template <typename Match>
+bool midiOutSentTake(void const* owner, Match&& match, MidiOutSent& found) {
+	size_t best = kMaxMidiOutSent;
+	for (size_t i = 0; i < midiOutSentUsed; i++) {
+		if (midiOutSent[i].owner == owner && match(midiOutSent[i])
+		    && (best == kMaxMidiOutSent || (int32_t)(midiOutSent[i].order - midiOutSent[best].order) > 0)) {
+			best = i;
+		}
+	}
+	if (best == kMaxMidiOutSent) {
+		return false;
+	}
+	found = midiOutSent[best];
+	midiOutSent[best].owner = nullptr;
+	midiOutSentTrim();
+	return true;
+}
+
+void midiOutSentForget(void const* owner) {
+	for (size_t i = 0; i < midiOutSentUsed; i++) {
+		if (midiOutSent[i].owner == owner) {
+			midiOutSent[i].owner = nullptr;
+		}
+	}
+	midiOutSentTrim();
+}
+
+void sendMidiOutNoteOff(Sound const* sound, int32_t note, int32_t channel) {
+	midiEngine.sendNote(sound, false, note, kDefaultNoteOffVelocity, channel, 0);
+}
+} // namespace
 
 Sound::Sound() : patcher(kPatcherConfigForSound, globalSourceValues, paramFinalValues) {
 	unpatchedParamKind_ = params::Kind::UNPATCHED_SOUND;
@@ -154,6 +244,11 @@ void Sound::initParams(ParamManager* paramManager) {
 	unpatchedParams->params[params::UNPATCHED_SOUND_CLOUDS_SPREAD].setCurrentValueBasicForSetup(0);
 	unpatchedParams->params[params::UNPATCHED_SOUND_CLOUDS_FEEDBACK].setCurrentValueBasicForSetup(-2147483648);
 	unpatchedParams->params[params::UNPATCHED_SOUND_CLOUDS_REVERB].setCurrentValueBasicForSetup(-2147483648);
+
+	// Elixir's gold knobs start unset: an Elixir sound fills them from its patch (seedElixirKnobs).
+	for (int32_t p = params::UNPATCHED_SOUND_ELIXIR_ATTACK; p <= params::UNPATCHED_SOUND_ELIXIR_LFO_AMOUNT; p++) {
+		unpatchedParams->params[p].setCurrentValueBasicForSetup(deluge::dsp::elixir::kKnobUnset);
+	}
 
 	PatchedParamSet* patchedParams = paramManager->getPatchedParamSet();
 	patchedParams->params[params::LOCAL_VOLUME].setCurrentValueBasicForSetup(0);
@@ -915,6 +1010,7 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		// Set default values in case they are not configured.
 		lfoConfig[LFO1_ID].syncLevel = SYNC_LEVEL_NONE;
 		lfoConfig[LFO1_ID].syncType = SYNC_TYPE_EVEN;
+		lfoConfig[LFO1_ID].phaseDegrees = 0;
 		reader.match('{');
 		while (*(tagName = reader.readNextTagOrAttributeName())) {
 			if (!strcmp(tagName, "type")) {
@@ -936,6 +1032,11 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 				    (SyncLevel)song->convertSyncLevelFromFileValueToInternalValue(reader.readTagOrAttributeValueInt());
 				reader.exitTag("syncLevel");
 			}
+			else if (!strcmp(tagName, "phase")) {
+				lfoConfig[LFO1_ID].phaseDegrees =
+				    static_cast<uint16_t>(std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, 359));
+				reader.exitTag("phase");
+			}
 			else {
 				reader.exitTag(tagName);
 			}
@@ -948,6 +1049,7 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		// Set default values in case they are not configured.
 		lfoConfig[LFO2_ID].syncLevel = SYNC_LEVEL_NONE;
 		lfoConfig[LFO2_ID].syncType = SYNC_TYPE_EVEN;
+		lfoConfig[LFO2_ID].phaseDegrees = 0;
 		reader.match('{');
 		while (*(tagName = reader.readNextTagOrAttributeName())) {
 			if (!strcmp(tagName, "type")) {
@@ -969,6 +1071,11 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 				    (SyncLevel)song->convertSyncLevelFromFileValueToInternalValue(reader.readTagOrAttributeValueInt());
 				reader.exitTag("syncLevel");
 			}
+			else if (!strcmp(tagName, "phase")) {
+				lfoConfig[LFO2_ID].phaseDegrees =
+				    static_cast<uint16_t>(std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, 359));
+				reader.exitTag("phase");
+			}
 			else {
 				reader.exitTag(tagName);
 			}
@@ -981,6 +1088,7 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		// Set default values in case they are not configured.
 		lfoConfig[LFO3_ID].syncLevel = SYNC_LEVEL_NONE;
 		lfoConfig[LFO3_ID].syncType = SYNC_TYPE_EVEN;
+		lfoConfig[LFO3_ID].phaseDegrees = 0;
 		reader.match('{');
 		while (*(tagName = reader.readNextTagOrAttributeName())) {
 			if (!strcmp(tagName, "type")) {
@@ -1002,6 +1110,11 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 				    (SyncLevel)song->convertSyncLevelFromFileValueToInternalValue(reader.readTagOrAttributeValueInt());
 				reader.exitTag("syncLevel");
 			}
+			else if (!strcmp(tagName, "phase")) {
+				lfoConfig[LFO3_ID].phaseDegrees =
+				    static_cast<uint16_t>(std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, 359));
+				reader.exitTag("phase");
+			}
 			else {
 				reader.exitTag(tagName);
 			}
@@ -1014,6 +1127,7 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 		// Set default values in case they are not configured.
 		lfoConfig[LFO4_ID].syncLevel = SYNC_LEVEL_NONE;
 		lfoConfig[LFO4_ID].syncType = SYNC_TYPE_EVEN;
+		lfoConfig[LFO4_ID].phaseDegrees = 0;
 		reader.match('{');
 		while (*(tagName = reader.readNextTagOrAttributeName())) {
 			if (!strcmp(tagName, "type")) {
@@ -1035,12 +1149,48 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 				    (SyncLevel)song->convertSyncLevelFromFileValueToInternalValue(reader.readTagOrAttributeValueInt());
 				reader.exitTag("syncLevel");
 			}
+			else if (!strcmp(tagName, "phase")) {
+				lfoConfig[LFO4_ID].phaseDegrees =
+				    static_cast<uint16_t>(std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, 359));
+				reader.exitTag("phase");
+			}
 			else {
 				reader.exitTag(tagName);
 			}
 		}
 		reader.exitTag("lfo4", true);
 		// No resync for LFO4
+	}
+
+	else if (!strcmp(tagName, "envelopeExtras")) {
+		reader.match('{');
+		while (*(tagName = reader.readNextTagOrAttributeName())) {
+			bool done = false;
+			for (int32_t e = 0; e < kNumEnvelopes; e++) {
+				char shapeName[] = "shape1";
+				char repeatName[] = "repeat1";
+				shapeName[5] = '1' + e;
+				repeatName[6] = '1' + e;
+				if (!strcmp(tagName, shapeName)) {
+					envelopeShape[e] =
+					    static_cast<int8_t>(std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), -50, 50));
+					reader.exitTag(tagName);
+					done = true;
+					break;
+				}
+				if (!strcmp(tagName, repeatName)) {
+					envelopeRepeat[e] =
+					    static_cast<uint8_t>(std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, 8));
+					reader.exitTag(tagName);
+					done = true;
+					break;
+				}
+			}
+			if (!done) {
+				reader.exitTag(tagName);
+			}
+		}
+		reader.exitTag("envelopeExtras", true);
 	}
 
 	else if (!strcmp(tagName, "sideChainSend")) {
@@ -1320,6 +1470,7 @@ Error Sound::readTagFromFileOrError(Deserializer& reader, char const* tagName, P
 			}
 		}
 		reader.exitTag("midiOutput", true);
+		prepareMidiOutLedger();
 	}
 
 	else {
@@ -1562,11 +1713,21 @@ void Sound::noteOn(ModelStackWithThreeMainThings* modelStack, ArpeggiatorBase* a
 	// These will get left here even after the note has long gone (for sequenced notes anyway), but I can't actually
 	// find any negative consequence of this, or need to ever remove them en masse.
 	arpeggiator->noteOn(arpSettings, noteCodePreArp, velocity, &instruction, fromMIDIChannel, mpeValues);
+	const bool arpGaveNoOffs = instruction.noteCodeOffPostArp[0] == ARP_NOTE_NONE;
 
 	// Note-event seam. Runs after the arp and before the dispatch, arp on or off - the arp passes through
 	// when mode == OFF, so this fires either way with no extra plumbing. A note-mapping effect needs only
 	// this axis; it does not need the clock at all.
-	if (!runMidiFxOnNoteEvent(instruction)) {
+	const bool keepNote = runMidiFxOnNoteEvent(instruction);
+
+	// Fix #31: a note-off the MIDI FX chain added (Gate Time releasing an earlier held note of the same pitch) goes
+	// out to SOUND > MIDI > CHANNEL before the note-on - gear that stacks same-key note-ons kept the extra note on.
+	// The Deluge's own voices are left exactly as they were: they never stacked a stuck note, and legato depends on
+	// the held voice staying on.
+	if (arpGaveNoOffs) {
+		sendMidiOutNoteOffs(modelStackWithSoundFlags, instruction);
+	}
+	if (!keepNote) {
 		return;
 	}
 
@@ -1628,6 +1789,23 @@ void Sound::noteOff(ModelStackWithThreeMainThings* modelStack, ArpeggiatorBase* 
 	reassessRenderSkippingStatus(modelStackWithSoundFlags);
 }
 
+void Sound::sendMidiOutNoteOffs(ModelStackWithSoundFlags* modelStack, ArpReturnInstruction const& instruction) {
+	// Without note tails the note-off already went out right after its note-on (noteOnPostArpeggiator).
+	if (outputMidiChannel == MIDI_CHANNEL_NONE || !allowNoteTails(modelStack, true)) {
+		return;
+	}
+	for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+		if (instruction.noteCodeOffPostArp[n] == ARP_NOTE_NONE) {
+			break;
+		}
+		// As noteOffPostArpeggiator does for one note, MIDI side only
+		int32_t outputNoteCode = sendOutputMidiNoteOffFor(instruction.noteCodeOffPostArp[n]);
+		if (midiOutLedger_.ledger != nullptr) {
+			midiOutLedger_.ledger->noteOff(outputNoteCode);
+		}
+	}
+}
+
 bool Sound::runMidiFxOnNoteEvent(ArpReturnInstruction& instruction) {
 	auto* midiFx = getMidiFx();
 	if (midiFx == nullptr || midiFx->isEmpty()) {
@@ -1657,6 +1835,31 @@ bool Sound::dispatchArpNoteOffs(ModelStackWithSoundFlags* modelStackWithSoundFla
 	return atLeastOneOff;
 }
 
+namespace {
+constexpr uint32_t kElixirEndlessFadeIncrement = 8192; // ~23 ms, the Stop fade from fix #14
+} // namespace
+
+void Sound::fadeOutEndlessElixirVoices(int32_t onlyNoteCode) {
+	if (!isElixir()) {
+		return;
+	}
+	for (const auto& voice : voices_) {
+		if (voice->envelopes[0].state >= EnvelopeStage::RELEASE) {
+			continue; // already on its way out
+		}
+		if (onlyNoteCode != ALL_NOTES_OFF && voice->noteCodeAfterArpeggiation != onlyNoteCode) {
+			continue;
+		}
+		for (int32_t u = 0; u < numUnison; u++) {
+			const deluge::dsp::elixir::Voice* ev = voice->unisonParts[u].sources[0].elixirVoice;
+			if (ev != nullptr && ev->neverEnds()) {
+				voice->envelopes[0].unconditionalRelease(EnvelopeStage::FAST_RELEASE, kElixirEndlessFadeIncrement);
+				break;
+			}
+		}
+	}
+}
+
 void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t noteCodePreArp, int32_t noteCodePostArp,
                                   int32_t velocity, int16_t const* mpeValues, uint32_t sampleSyncLength,
                                   int32_t ticksLate, uint32_t samplesLate, int32_t fromMIDIChannel) {
@@ -1664,6 +1867,13 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 	const ActiveVoice* voiceForLegato = nullptr;
 
 	auto* paramManager = static_cast<ParamManagerForTimeline*>(modelStack->paramManager);
+
+	// Fix #29: on the LXR-02 an endless hit (Attack or Decay 127) holds until the drum is struck again. A POLY row
+	// would instead stack a new endless voice on each hit, and nothing but Stop ended them. Fade the earlier one -
+	// any on a kit row (one drum), the same note on a synth. The other modes already cut the old voice below.
+	if (polyphonic == PolyphonyMode::POLY && isElixir()) [[unlikely]] {
+		fadeOutEndlessElixirVoices(isDrum() ? ALL_NOTES_OFF : noteCodePostArp);
+	}
 
 	// If not polyphonic, stop any notes which are releasing, now
 	if (!voices_.empty() && polyphonic != PolyphonyMode::POLY) [[unlikely]] {
@@ -1751,24 +1961,100 @@ void Sound::noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t 
 	// Send midi out for sound drums
 	if (outputMidiChannel != MIDI_CHANNEL_NONE) {
 		int32_t outputNoteCode = noteCodePostArp;
-		if (outputMidiNoteForDrum != MIDI_NOTE_NONE) {
-			int32_t noteCodeDiff = noteCodePostArp - kNoteForDrum;
-			outputNoteCode = outputMidiNoteForDrum + noteCodeDiff;
-			if (outputNoteCode < 0) {
-				outputNoteCode = 0;
-			}
-			else if (outputNoteCode > 127) {
-				outputNoteCode = 127;
-			}
-		}
-		midiEngine.sendNote(this, true, outputNoteCode, velocity, outputMidiChannel, 0);
+		outputNoteCode = outputMidiNoteFor(outputNoteCode);
+		sendOutputMidiNote(true, outputNoteCode, velocity);
 
 		// If the note doesn't have a tail (for ONCE samples for example and if ARP is OFF), we will never get a noteOff
 		// event to be called by the sequencer, so we need to "off" the note right now
 		if (!allowNoteTails(modelStack, true)) {
-			midiEngine.sendNote(this, false, outputNoteCode, kDefaultNoteOffVelocity, outputMidiChannel, 0);
+			sendOutputMidiNote(false, outputNoteCode, kDefaultNoteOffVelocity);
+		}
+		else {
+			if (outputNoteCode >= 0 && outputNoteCode < 128) {
+				// Its note-off goes out the way this went out (review 12.4)
+				midiOutSentRecord(&midiOutLedger_, noteCodePostArp, outputNoteCode, outputMidiChannel);
+			}
+			recordMidiOutNoteOn(modelStack, noteCodePreArp, outputNoteCode);
 		}
 	}
+}
+
+// Rudement stop sweep. See io/midi/midi_out_ledger.h.
+Sound::MidiOutLedgerSlot::MidiOutLedgerSlot() : ledger(nullptr) {
+}
+
+Sound::MidiOutLedgerSlot::~MidiOutLedgerSlot() {
+	delete ledger;
+	midiOutSentForget(this);
+}
+
+void Sound::recordMidiOutNoteOn(ModelStackWithSoundFlags* modelStack, int32_t noteCodePreArp, int32_t note) {
+	// Live: a kit row being auditioned, or a synth note auditioning by its pre-arp note (as every arp note made from
+	// it is). Those are the player's to release.
+	bool live = isDrum() ? static_cast<SoundDrum*>(this)->auditioned
+	                     : static_cast<SoundInstrument*>(this)->isNoteAuditioning(noteCodePreArp);
+	TimelineCounter* counter = modelStack->getTimelineCounterAllowNull();
+	Clip const* owner = (live || counter == nullptr) ? nullptr : static_cast<Clip const*>(counter);
+	// Never allocate here: this runs inside the audio render (arp / pending notes). The ledger is made when the MIDI
+	// channel is set (menu) or read from the file - see prepareMidiOutLedger(). Without one (no RAM then), the note
+	// just isn't covered by the sweep.
+	if (midiOutLedger_.ledger == nullptr) {
+		return;
+	}
+	midiOutLedger_.ledger->noteOn(note, outputMidiChannel, owner);
+}
+
+void Sound::prepareMidiOutLedger() {
+	if (outputMidiChannel == MIDI_CHANNEL_NONE || midiOutLedger_.ledger != nullptr) {
+		return;
+	}
+	try {
+		midiOutLedger_.ledger = new MidiOutLedger();
+	} catch (deluge::exception e) {
+		// no RAM: this sound's MIDI-out notes just aren't covered by the sweep
+	}
+}
+
+void Sound::releaseHangingMidiOut(Clip const* onlyClip) {
+	if (midiOutLedger_.ledger == nullptr) {
+		return;
+	}
+	midiOutLedger_.ledger->release(onlyClip, [this](int32_t note, int32_t channel) {
+		// The way the note-on went out, if it's written down (review 12.4)
+		MidiOutSent sent;
+		midiOutSentTake(
+		    &midiOutLedger_, [&](MidiOutSent const& e) { return e.note == note && e.channel == channel; }, sent);
+		sendMidiOutNoteOff(this, note, channel);
+	});
+}
+
+// A note-off for a post-arp note code, sent the way its note-on went out (review 12.4). Returns the note sent.
+int32_t Sound::sendOutputMidiNoteOffFor(int32_t noteCode) {
+	MidiOutSent sent;
+	if (midiOutSentTake(&midiOutLedger_, [&](MidiOutSent const& e) { return e.code == noteCode; }, sent)) {
+		sendMidiOutNoteOff(this, sent.note, sent.channel);
+		return sent.note;
+	}
+	int32_t outputNoteCode = outputMidiNoteFor(noteCode);
+	sendOutputMidiNote(false, outputNoteCode, kDefaultNoteOffVelocity);
+	return outputNoteCode;
+}
+
+// A sound's MIDI output (SOUND > MIDI > CHANNEL): kit rows send relative to their NOTE, as stock.
+int32_t Sound::outputMidiNoteFor(int32_t noteCode) {
+	int32_t base = outputMidiNoteForDrum;
+	if (base == MIDI_NOTE_NONE) {
+		return noteCode;
+	}
+	return std::clamp<int32_t>(base + (noteCode - kNoteForDrum), 0, 127);
+}
+
+void Sound::sendOutputMidiNote(bool on, int32_t note, int32_t velocity) {
+	midiEngine.sendNote(this, on, note, velocity, outputMidiChannel, 0);
+}
+
+void Sound::sendOutputMidiPolyAT(int32_t note, int32_t value7) {
+	midiEngine.sendPolyphonicAftertouch(this, outputMidiChannel, value7, note, kMIDIOutputFilterNoMPE);
 }
 
 void Sound::polyphonicExpressionEventOnChannelOrNote(int32_t newValue, int32_t expressionDimension,
@@ -1799,8 +2085,7 @@ void Sound::polyphonicExpressionEventOnChannelOrNote(int32_t newValue, int32_t e
 				if (arpNote.noteCodeOnPostArp[n] == ARP_NOTE_NONE) {
 					break;
 				}
-				midiEngine.sendPolyphonicAftertouch(this, outputMidiChannel, value7, arpNote.noteCodeOnPostArp[n],
-				                                    kMIDIOutputFilterNoMPE);
+				sendOutputMidiPolyAT(arpNote.noteCodeOnPostArp[n], value7);
 			}
 		}
 		else if (getArp()->getArpType() == ArpType::SYNTH) {
@@ -1814,8 +2099,7 @@ void Sound::polyphonicExpressionEventOnChannelOrNote(int32_t newValue, int32_t e
 					if (arpNote->noteCodeOnPostArp[n] == ARP_NOTE_NONE) {
 						break;
 					}
-					midiEngine.sendPolyphonicAftertouch(this, outputMidiChannel, value7, arpNote->noteCodeOnPostArp[n],
-					                                    kMIDIOutputFilterNoMPE);
+					sendOutputMidiPolyAT(arpNote->noteCodeOnPostArp[n], value7);
 				}
 			}
 		}
@@ -1846,21 +2130,10 @@ void Sound::noteOffPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t
 				if (getArp()->glideNoteCodeCurrentlyOnPostArp[n] == ARP_NOTE_NONE) {
 					break;
 				}
-				int32_t outputNoteCode = getArp()->glideNoteCodeCurrentlyOnPostArp[n];
-				if (outputMidiNoteForDrum != MIDI_NOTE_NONE) {
-					// If note for drums is set then this is a SoundDrum and we must use the relative note code
-					// (relative to kNoteForDrum)
-					int32_t noteCodeDiff = outputNoteCode - kNoteForDrum;
-					outputNoteCode = outputMidiNoteForDrum + noteCodeDiff;
-					// Correct if out of bounds
-					if (outputNoteCode < 0) {
-						outputNoteCode = 0;
-					}
-					else if (outputNoteCode > 127) {
-						outputNoteCode = 127;
-					}
+				int32_t outputNoteCode = sendOutputMidiNoteOffFor(getArp()->glideNoteCodeCurrentlyOnPostArp[n]);
+				if (midiOutLedger_.ledger != nullptr) {
+					midiOutLedger_.ledger->noteOff(outputNoteCode);
 				}
-				midiEngine.sendNote(this, false, outputNoteCode, kDefaultNoteOffVelocity, outputMidiChannel, 0);
 
 				// The "voice" related code below will switch off the voice anyway, so it is safe to clean this flag so
 				// we don't send two note offs if a normal noteOff or playback stop is received later
@@ -1872,21 +2145,10 @@ void Sound::noteOffPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t
 				if (getArp()->active_note.noteCodeOnPostArp[n] == ARP_NOTE_NONE) {
 					break;
 				}
-				int32_t outputNoteCode = getArp()->active_note.noteCodeOnPostArp[n];
-				if (outputMidiNoteForDrum != MIDI_NOTE_NONE) {
-					// If note for drums is set then this is a SoundDrum and we must use the relative note code
-					// (relative to kNoteForDrum)
-					int32_t noteCodeDiff = outputNoteCode - kNoteForDrum;
-					outputNoteCode = outputMidiNoteForDrum + noteCodeDiff;
-					// Correct if out of bounds
-					if (outputNoteCode < 0) {
-						outputNoteCode = 0;
-					}
-					else if (outputNoteCode > 127) {
-						outputNoteCode = 127;
-					}
+				int32_t outputNoteCode = sendOutputMidiNoteOffFor(getArp()->active_note.noteCodeOnPostArp[n]);
+				if (midiOutLedger_.ledger != nullptr) {
+					midiOutLedger_.ledger->noteOff(outputNoteCode);
 				}
-				midiEngine.sendNote(this, false, outputNoteCode, kDefaultNoteOffVelocity, outputMidiChannel, 0);
 
 				// The "voice" related code below will switch off the voice anyway, so it is safe to clean this flag so
 				// we don't send two note offs if a normal noteOff or playback stop is received later
@@ -1898,27 +2160,26 @@ void Sound::noteOffPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t
 			// We have an specific note code, so we'll directly use that.
 			// This method has been called from the arp's noteOff so the handling of "noteCodeCurrentlyOnPostArp" has
 			// already been done there
-			int32_t outputNoteCode = noteCode;
-			if (outputMidiNoteForDrum != MIDI_NOTE_NONE) {
-				// If note for drums is set then this is a SoundDrum and we must use the relative note code
-				// (relative to kNoteForDrum)
-				int32_t noteCodeDiff = outputNoteCode - kNoteForDrum;
-				outputNoteCode = outputMidiNoteForDrum + noteCodeDiff;
-				// Correct if out of bounds
-				if (outputNoteCode < 0) {
-					outputNoteCode = 0;
+			int32_t outputNoteCode = sendOutputMidiNoteOffFor(noteCode);
+				if (midiOutLedger_.ledger != nullptr) {
+					midiOutLedger_.ledger->noteOff(outputNoteCode);
 				}
-				else if (outputNoteCode > 127) {
-					outputNoteCode = 127;
-				}
-			}
-			midiEngine.sendNote(this, false, outputNoteCode, kDefaultNoteOffVelocity, outputMidiChannel, 0);
 		}
 	}
 	if (outputMidiChannel != MIDI_CHANNEL_NONE && noteCode == ALL_NOTES_OFF) {
+		// Anything still written down as on goes off the way it went out (review 12.4): the all-notes-off below only
+		// reaches the current channel
+		MidiOutSent sent;
+		while (midiOutSentTake(&midiOutLedger_, [](MidiOutSent const&) { return true; }, sent)) {
+			sendMidiOutNoteOff(this, sent.note, sent.channel);
+		}
 		// Besides all the previous specific note offs already sent, send also this special MIDI message,
 		// just in case some other note is still playing and we didn't have track of it
 		midiEngine.sendAllNotesOff(this, outputMidiChannel, kMIDIOutputFilterNoMPE);
+		// All-notes-off covers everything the stop sweep was holding.
+		if (midiOutLedger_.ledger != nullptr) {
+			midiOutLedger_.ledger->clear();
+		}
 	}
 
 	if (voices_.empty()) {
@@ -2009,7 +2270,9 @@ bool Sound::allowNoteTails(ModelStackWithSoundFlags* modelStack, bool disregardS
 
 		anyActiveSources = sourceEverActive || anyActiveSources;
 
-		if (sourceEverActive
+		// Elixir is a one-shot, like a play-once sample: each note runs its own amp envelope to the
+		// end and frees itself, so on its own it never needs the note-off.
+		if (sourceEverActive && sources[s].oscType != OscType::ELIXIR
 		    && (sources[s].oscType != OscType::SAMPLE || sources[s].repeatMode != SampleRepeatMode::ONCE
 		        || (!disregardSampleLoop && sources[s].hasAnyLoopEndPoint()))) {
 			return true;
@@ -2233,10 +2496,13 @@ void Sound::reassessRenderSkippingStatus(ModelStackWithSoundFlags* modelStack, b
 	// pending - otherwise it'd stay pending forever (issue #2262)
 	// Wisps keeps sounding after the notes stop (grains, repeats, tails, a frozen buffer), so a
 	// Sound with it audible keeps rendering, like one with delay repeats still going.
+	// A MIDI FX Retrig roll lives on render() too: a short hit's voice ends between repeats, and if
+	// rendering stopped there the roll stalled until the next note (review 2.4).
+	auto* midiFxChain = getMidiFx();
 	bool skippingStatusNow =
 	    (voices_.empty() && (delay.repeatsUntilAbandon == 0u) && !stutterer.isStuttering(this) && !cloudsWantsRendering()
 	     && ((arpSettings == nullptr) || !getArp()->hasAnyInputNotesActive() || arpSettings->mode == ArpMode::OFF)
-	     && !getArp()->hasPendingNotes(arpSettings));
+	     && !getArp()->hasPendingNotes(arpSettings) && (midiFxChain == nullptr || !midiFxChain->wantsRender()));
 
 	if (skippingStatusNow != skippingRendering) {
 
@@ -2587,9 +2853,11 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 	if (!voices_.empty()) {
 
 		// Very often, we'll just apply panning here at the Sound level rather than the Voice level
+		// An Elixir row whose LFO / velocity moves its pan pans each voice by its own swing (Voice::render).
 		bool applyingPanAtVoiceLevel =
 		    (AudioEngine::renderInStereo
-		     && paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN));
+		     && (paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN)
+		         || (isElixir() && deluge::dsp::elixir::hasPanMod(sources[0].elixirPatch))));
 
 		// Setup filters
 		bool thisHasFilters = hasFilters();
@@ -3071,6 +3339,11 @@ void Sound::doneReadingFromFile() {
 	calculateEffectiveVolume();
 	recalculateFineTuner();
 
+	// A kit saved before Elixir had its own knobs (every converted LXR kit) gets them now.
+	if (isElixir()) {
+		setElixirKnobs(true);
+	}
+
 	for (int32_t s = 0; s < kNumSources; s++) {
 		sources[s].doneReadingFromFile(this);
 	}
@@ -3141,6 +3414,86 @@ void Sound::setupUnisonStereoSpread() {
 void Sound::calculateEffectiveVolume() {
 	// volumeNeutralValueForUnison = (float)getParamNeutralValue(params::LOCAL_VOLUME) / sqrt(numUnison);
 	volumeNeutralValueForUnison = (float)134217728 / sqrtf(numUnison);
+}
+
+// Elixir Drums on the gold knobs. Top / bottom of each pair:
+//   Filter    LXR cutoff / resonance          (instead of the Deluge LPF)
+//   Envelope  LXR attack / decay              (instead of env 1 attack / release)
+//   Mod       LXR LFO rate / amount           (instead of LFO 1 rate / LFO 1 -> pitch)
+//   Custom 1  stutter / pitch                 (instead of stutter / portamento)
+//   Custom 2  tone / drive                    (instead of sample rate reduction / bitcrush)
+// Volume / pan, delay and reverb / sidechain stay as they are. Attack, cutoff, resonance, drive
+// and the LFO are offsets on the row's own settings; decay and tone are its Decay / Tone params.
+void Sound::setElixirKnobs(bool on) {
+	using namespace params;
+	struct Pair {
+		int32_t slot;
+		int32_t stockTop, stockBottom; // stockBottom -1: the LFO 1 -> pitch cable
+		int32_t elixirTop, elixirBottom;
+	};
+	static constexpr int32_t U = UNPATCHED_START;
+	static constexpr Pair kPairs[] = {
+	    {1, LOCAL_LPF_FREQ, LOCAL_LPF_RESONANCE, U + UNPATCHED_SOUND_ELIXIR_CUTOFF,
+	     U + UNPATCHED_SOUND_ELIXIR_RESONANCE},
+	    {2, LOCAL_ENV_0_ATTACK, LOCAL_ENV_0_RELEASE, U + UNPATCHED_SOUND_ELIXIR_ATTACK, LOCAL_OSC_A_PHASE_WIDTH},
+	    {5, GLOBAL_LFO_FREQ_1, -1, U + UNPATCHED_SOUND_ELIXIR_LFO_RATE, U + UNPATCHED_SOUND_ELIXIR_LFO_AMOUNT},
+	    {7, U + UNPATCHED_SAMPLE_RATE_REDUCTION, U + UNPATCHED_BITCRUSHING, LOCAL_OSC_A_WAVE_INDEX,
+	     U + UNPATCHED_SOUND_ELIXIR_DRIVE},
+	};
+	auto isStockBottom = [](const ParamDescriptor& d, int32_t p) {
+		if (p == -1) {
+			return d.isSetToParamAndSource(LOCAL_PITCH_ADJUST, PatchSource::LFO_GLOBAL_1);
+		}
+		return d.isSetToParamWithNoSource(p);
+	};
+	for (const Pair& pr : kPairs) {
+		ParamDescriptor& top = modKnobs[pr.slot][1].paramDescriptor;
+		ParamDescriptor& bottom = modKnobs[pr.slot][0].paramDescriptor;
+		if (on) {
+			if (top.isSetToParamWithNoSource(pr.stockTop) && isStockBottom(bottom, pr.stockBottom)) {
+				top.setToHaveParamOnly(pr.elixirTop);
+				bottom.setToHaveParamOnly(pr.elixirBottom);
+			}
+		}
+		else if (top.isSetToParamWithNoSource(pr.elixirTop) && bottom.isSetToParamWithNoSource(pr.elixirBottom)) {
+			top.setToHaveParamOnly(pr.stockTop);
+			if (pr.stockBottom == -1) {
+				bottom.setToHaveParamAndSource(LOCAL_PITCH_ADJUST, PatchSource::LFO_GLOBAL_1);
+			}
+			else {
+				bottom.setToHaveParamOnly(pr.stockBottom);
+			}
+		}
+	}
+	// Custom 1: portamento does nothing on a drum hit, pitch does. (Kit rows have pitch there already.)
+	if (on && modKnobs[6][0].paramDescriptor.isSetToParamWithNoSource(U + UNPATCHED_PORTAMENTO)) {
+		modKnobs[6][0].paramDescriptor.setToHaveParamOnly(LOCAL_PITCH_ADJUST);
+	}
+}
+
+void Sound::seedElixirKnobs(ParamManager& paramManager, bool all) {
+	if (!paramManager.containsAnyMainParamCollections()) {
+		return;
+	}
+	const auto& p = sources[0].elixirPatch;
+	int32_t lfoRate = 64;
+	int32_t lfoAmount = 0;
+	for (const auto& m : p.mods) {
+		if (m.source == deluge::dsp::elixir::Mod::kLfo) {
+			lfoRate = m.freq;
+			lfoAmount = m.amount;
+			break;
+		}
+	}
+	const int32_t values[] = {p.attack, p.cutoff, p.resonance, p.drive, lfoRate, lfoAmount};
+	UnpatchedParamSet* set = paramManager.getUnpatchedParamSet();
+	for (int32_t k = 0; k < 6; k++) {
+		AutoParam& param = set->params[params::UNPATCHED_SOUND_ELIXIR_ATTACK + k];
+		if (param.isAutomated() || (!all && param.getCurrentValue() != deluge::dsp::elixir::kKnobUnset)) {
+			continue;
+		}
+		param.setCurrentValueBasicForSetup(deluge::dsp::elixir::knobParamFromLxr(values[k]));
+	}
 }
 
 // May change mod knob functions. You must update mod knob levels after calling this
@@ -3368,6 +3721,20 @@ Error Sound::readFromFile(Deserializer& reader, ModelStackWithModControllable* m
 
 		possiblySetupDefaultExpressionPatching(&paramManager);
 
+		if (isElixir()) {
+			// A format-1 file kept Decay in pulse width's upper half; now it uses the whole range.
+			if (elixirDecayFormat1_) {
+				AutoParam& decay = paramManager.getPatchedParamSet()->params[params::LOCAL_OSC_A_PHASE_WIDTH];
+				if (!decay.isAutomated()) {
+					decay.setCurrentValueBasicForSetup(
+					    deluge::dsp::elixir::decayParamFromFormat1(decay.getCurrentValue()));
+				}
+			}
+			// Elixir's gold knobs start where the kit has those settings (a converted kit has no knob values).
+			seedElixirKnobs(paramManager, false);
+		}
+		elixirDecayFormat1_ = false;
+
 		// And, we file it with the Song
 		modelStack->song->backUpParamManager(this, (Clip*)modelStack->getTimelineCounterAllowNull(), &paramManager,
 		                                     true);
@@ -3490,6 +3857,21 @@ Error Sound::readSourceFromFile(Deserializer& reader, int32_t s, ParamManagerFor
 		else if (!strcmp(tagName, "reversed")) {
 			source->sampleControls.reversed = reader.readTagOrAttributeValueInt();
 			reader.exitTag("reversed");
+		}
+		else if (!strcmp(tagName, "elixir")) {
+			// Version byte, then Patch's bytes in their append-only order. Room for a future firmware's
+			// extra fields: they are read past, and anything a file lacks keeps the model's default.
+			uint8_t bytes[160];
+			const int32_t len = reader.readTagOrAttributeValueHexBytes(bytes, sizeof(bytes));
+			if (len >= 2 && bytes[0] >= 1) {
+				deluge::dsp::elixir::patchFromBytes(source->elixirPatch, bytes + 1, len - 1);
+				elixirDecayFormat1_ = bytes[0] == 1; // Decay's param is converted once the params are in
+			}
+			reader.exitTag("elixir");
+		}
+		else if (!strcmp(tagName, "elixirFx")) {
+			source->elixirFxSend = reader.readTagOrAttributeValueInt() != 0;
+			reader.exitTag("elixirFx");
 		}
 		else if (!strcmp(tagName, "plaitsaux")) {
 			source->plaitsAux = (reader.readTagOrAttributeValueInt() != 0);
@@ -3877,6 +4259,18 @@ void Sound::writeSourceToFile(Serializer& writer, int32_t s, char const* tagName
 				goto justCloseTag;
 			}
 		}
+		else if (source->oscType == OscType::ELIXIR && synthMode != SynthMode::FM) {
+			// Decay and Tone need nothing here: they are OSC 1's pulse width and wave index, which the
+			// param set already saves (automation included).
+			uint8_t bytes[1 + deluge::dsp::elixir::kPatchBytes];
+			bytes[0] = deluge::dsp::elixir::kFileFormatVersion;
+			deluge::dsp::elixir::patchToBytes(source->elixirPatch, bytes + 1);
+			writer.writeAttributeHexBytes("elixir", bytes, sizeof(bytes));
+			if (source->elixirFxSend) {
+				writer.writeAttribute("elixirFx", 1);
+			}
+			goto justCloseTag;
+		}
 		else if (source->oscType == OscType::PLAITS && synthMode != SynthMode::FM) {
 			// Written unconditionally so a preset always records which model it
 			// meant. Harmonics/Timbre/Morph need nothing here -- they are
@@ -3939,6 +4333,13 @@ static bool readCloudsParamTag(Deserializer& reader, char const* tagName, Unpatc
 	    {"cloudsSpread", params::UNPATCHED_SOUND_CLOUDS_SPREAD},
 	    {"cloudsFeedback", params::UNPATCHED_SOUND_CLOUDS_FEEDBACK},
 	    {"cloudsReverb", params::UNPATCHED_SOUND_CLOUDS_REVERB},
+	    // (and Elixir's gold-knob offsets, which ride the same lookup)
+	    {"lxrAttack", params::UNPATCHED_SOUND_ELIXIR_ATTACK},
+	    {"lxrCutoff", params::UNPATCHED_SOUND_ELIXIR_CUTOFF},
+	    {"lxrResonance", params::UNPATCHED_SOUND_ELIXIR_RESONANCE},
+	    {"lxrDrive", params::UNPATCHED_SOUND_ELIXIR_DRIVE},
+	    {"lxrLfoRate", params::UNPATCHED_SOUND_ELIXIR_LFO_RATE},
+	    {"lxrLfoAmount", params::UNPATCHED_SOUND_ELIXIR_LFO_AMOUNT},
 	};
 	for (auto const& t : kTags) {
 		if (!strcmp(tagName, t.tag)) {
@@ -4268,6 +4669,24 @@ void Sound::writeParamsToFile(Serializer& writer, ParamManager* paramManager, bo
 	                                       writeAutomation);
 	unpatchedParams->writeParamAsAttribute(writer, "cloudsReverb", params::UNPATCHED_SOUND_CLOUDS_REVERB,
 	                                       writeAutomation);
+	// Elixir's gold knobs, only once set (every other sound leaves them unset).
+	{
+		static constexpr struct {
+			char const* tag;
+			params::ParamType id;
+		} kElixirKnobs[] = {
+		    {"lxrAttack", params::UNPATCHED_SOUND_ELIXIR_ATTACK},
+		    {"lxrCutoff", params::UNPATCHED_SOUND_ELIXIR_CUTOFF},
+		    {"lxrResonance", params::UNPATCHED_SOUND_ELIXIR_RESONANCE},
+		    {"lxrDrive", params::UNPATCHED_SOUND_ELIXIR_DRIVE},
+		    {"lxrLfoRate", params::UNPATCHED_SOUND_ELIXIR_LFO_RATE},
+		    {"lxrLfoAmount", params::UNPATCHED_SOUND_ELIXIR_LFO_AMOUNT},
+		};
+		for (auto const& k : kElixirKnobs) {
+			unpatchedParams->writeParamAsAttribute(writer, k.tag, k.id, writeAutomation, true, nullptr,
+			                                       deluge::dsp::elixir::kKnobUnset);
+		}
+	}
 	unpatchedParams->writeParamAsAttribute(writer, "compressorShape", params::UNPATCHED_SIDECHAIN_SHAPE,
 	                                       writeAutomation);
 
@@ -4410,6 +4829,9 @@ void Sound::writeToFile(Serializer& writer, bool savingSong, ParamManager* param
 	writer.writeAbsoluteSyncLevelToFile(currentSong, "syncLevel", lfoConfig[LFO1_ID].syncLevel, false);
 	// Community Firmware parameters (always write them after the official ones, just before closing the parent tag)
 	writer.writeSyncTypeToFile(currentSong, "syncType", lfoConfig[LFO1_ID].syncType, false);
+	if (lfoConfig[LFO1_ID].phaseDegrees != 0) {
+		writer.writeAttribute("phase", static_cast<int32_t>(lfoConfig[LFO1_ID].phaseDegrees), false);
+	}
 	writer.closeTag();
 
 	writer.writeOpeningTagBeginning("lfo2");
@@ -4417,6 +4839,9 @@ void Sound::writeToFile(Serializer& writer, bool savingSong, ParamManager* param
 	// Community Firmware parameters
 	writer.writeAbsoluteSyncLevelToFile(currentSong, "syncLevel", lfoConfig[LFO2_ID].syncLevel, false);
 	writer.writeSyncTypeToFile(currentSong, "syncType", lfoConfig[LFO2_ID].syncType, false);
+	if (lfoConfig[LFO2_ID].phaseDegrees != 0) {
+		writer.writeAttribute("phase", static_cast<int32_t>(lfoConfig[LFO2_ID].phaseDegrees), false);
+	}
 	writer.closeTag();
 
 	writer.writeOpeningTagBeginning("lfo3");
@@ -4424,6 +4849,9 @@ void Sound::writeToFile(Serializer& writer, bool savingSong, ParamManager* param
 	writer.writeAbsoluteSyncLevelToFile(currentSong, "syncLevel", lfoConfig[LFO3_ID].syncLevel, false);
 	// Community Firmware parameters (always write them after the official ones, just before closing the parent tag)
 	writer.writeSyncTypeToFile(currentSong, "syncType", lfoConfig[LFO3_ID].syncType, false);
+	if (lfoConfig[LFO3_ID].phaseDegrees != 0) {
+		writer.writeAttribute("phase", static_cast<int32_t>(lfoConfig[LFO3_ID].phaseDegrees), false);
+	}
 	writer.closeTag();
 
 	writer.writeOpeningTagBeginning("lfo4");
@@ -4431,7 +4859,30 @@ void Sound::writeToFile(Serializer& writer, bool savingSong, ParamManager* param
 	// Community Firmware parameters
 	writer.writeAbsoluteSyncLevelToFile(currentSong, "syncLevel", lfoConfig[LFO4_ID].syncLevel, false);
 	writer.writeSyncTypeToFile(currentSong, "syncType", lfoConfig[LFO4_ID].syncType, false);
+	if (lfoConfig[LFO4_ID].phaseDegrees != 0) {
+		writer.writeAttribute("phase", static_cast<int32_t>(lfoConfig[LFO4_ID].phaseDegrees), false);
+	}
 	writer.closeTag();
+
+	// Rudement envelope Shape / Repeat (from the LXR-02). Only written when used, so stock files stay identical.
+	{
+		bool anyEnvExtras = false;
+		for (int32_t e = 0; e < kNumEnvelopes; e++) {
+			anyEnvExtras |= (envelopeShape[e] != 0) || (envelopeRepeat[e] != 0);
+		}
+		if (anyEnvExtras) {
+			writer.writeOpeningTagBeginning("envelopeExtras");
+			for (int32_t e = 0; e < kNumEnvelopes; e++) {
+				char shapeName[] = "shape1";
+				char repeatName[] = "repeat1";
+				shapeName[5] = '1' + e;
+				repeatName[6] = '1' + e;
+				writer.writeAttribute(shapeName, static_cast<int32_t>(envelopeShape[e]), false);
+				writer.writeAttribute(repeatName, static_cast<int32_t>(envelopeRepeat[e]), false);
+			}
+			writer.closeTag();
+		}
+	}
 
 	if (synthMode == SynthMode::FM) {
 
@@ -4706,8 +5157,36 @@ bool Sound::modEncoderButtonAction(uint8_t whichModEncoder, bool on, ModelStackW
 
 	ModKnob* ourModKnob = &modKnobs[modKnobMode][whichModEncoder];
 
+	// Elixir's Filter knobs (LXR cutoff / resonance): a press steps through the LXR filter types, as a
+	// press on the stock filter knobs steps through the filter modes.
+	if (isElixir()
+	    && (ourModKnob->paramDescriptor.isSetToParamWithNoSource(params::UNPATCHED_START
+	                                                             + params::UNPATCHED_SOUND_ELIXIR_CUTOFF)
+	        || ourModKnob->paramDescriptor.isSetToParamWithNoSource(params::UNPATCHED_START
+	                                                                + params::UNPATCHED_SOUND_ELIXIR_RESONANCE))) {
+		if (on) {
+			deluge::gui::menu_item::elixir::cycleFilterType(*this);
+		}
+		return on;
+	}
+
 	if (ourModKnob->paramDescriptor.isSetToParamWithNoSource(params::UNPATCHED_START
 	                                                         + params::UNPATCHED_STUTTER_RATE)) {
+		// A kit row repeats instead (the LXR's roll) -- always on an Elixir row, on a sample row while Kit
+		// Repeat is on: see model/instrument/elixir_roll.h.
+		if (isDrum() && (isElixir() || deluge::elixir_roll::kitRepeatOn()) && modelStack->timelineCounterIsSet()) {
+			auto* clip = static_cast<InstrumentClip*>(modelStack->getTimelineCounter());
+			if (clip->type == ClipType::INSTRUMENT && clip->output->type == OutputType::KIT) {
+				if (on) {
+					deluge::elixir_roll::begin(static_cast<Kit*>(clip->output), clip, static_cast<SoundDrum*>(this),
+					                           false);
+				}
+				else {
+					deluge::elixir_roll::end();
+				}
+				return false;
+			}
+		}
 		if (on) {
 			beginStutter((ParamManagerForTimeline*)modelStack->paramManager);
 		}
@@ -5032,6 +5511,11 @@ bool Sound::renderingVoicesInStereo(ModelStackWithSoundFlags* modelStack) {
 	}
 
 	if (modelStack->paramManager->getPatchCableSet()->doesParamHaveSomethingPatchedToIt(params::LOCAL_PAN)) {
+		return true;
+	}
+
+	// Elixir: a modulator on the row's pan (e.g. the LXR hats' pan LFOs) pans each voice, so render in stereo.
+	if (isElixir() && deluge::dsp::elixir::hasPanMod(sources[0].elixirPatch)) {
 		return true;
 	}
 

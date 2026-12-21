@@ -69,6 +69,7 @@ public:
 	/// them while these returned null.
 	deluge::modulation::midi_fx::MidiFxChain* getMidiFx() override { return &midiFx; }
 	deluge::modulation::midi_fx::MidiFxSettings* getMidiFxSettings() override { return &midiFxSettings; }
+	void dispatchMidiFxFlushNoteOffs(ArpReturnInstruction& instruction) override;
 	ArpeggiatorSettings* getArpSettings(InstrumentClip* clip = nullptr) override { return &arpSettings; }
 	void resetTimeEnteredState();
 	const char* getName() override { return drumName.c_str(); }

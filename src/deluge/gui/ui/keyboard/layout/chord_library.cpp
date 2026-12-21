@@ -36,6 +36,12 @@ namespace {
 // in bland extensions that "don't sound good." We now only light the CORE chords: the basic triads and
 // sevenths. At a diatonic root exactly one triad + one seventh fit the scale, so each suggested root
 // shows just its two strongest options. Indices match the ChordList order in chords.cpp.
+/// The Chroma extras here (next-chord pulses, forced scale mode, key spelling) are behind the Chord names
+/// switch (fix #25). Off: Chord Library is stock's.
+inline bool chromaOn() {
+	return runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ChordNames);
+}
+
 inline bool isCoreSuggestionChord(int32_t chordNo) {
 	switch (chordNo) {
 	case 1:  // kMajor
@@ -82,7 +88,7 @@ void KeyboardLayoutChordLibrary::evaluatePads(PressedPad presses[kMaxNumKeyboard
 			}
 
 			// Brain: remember the chord just pressed (home) and suggest the next-best roots to flash.
-			if (getScaleModeEnabled()) {
+			if (chromaOn() && getScaleModeEnabled()) {
 				uint8_t rootPc = noteFromCoords(pressed.x) % kOctaveSize;
 				homeRootPc = rootPc;
 				homeChordNo = static_cast<int8_t>(chordNo);
@@ -209,6 +215,9 @@ void KeyboardLayoutChordLibrary::renderPads(RGB image[][kDisplayWidth + kSideBar
 	// Brain: pulse the harmonic options for where to go next. Every diatonic chord type at a suggested
 	// root pulses WHITE (triads, 7ths, 9ths — whatever fits the scale); the chord you pressed (home)
 	// pulses in its OWN colour, so you always know where you are. Pulse breathes ~0.75s to stand out.
+	if (!chromaOn()) {
+		return;
+	}
 	uint8_t phase = (AudioEngine::audioSampleTimer >> 7) & 0xFF;     // sawtooth, full cycle ~0.75s
 	uint8_t tri = (phase < 128) ? (phase * 2) : ((255 - phase) * 2); // triangle 0..255..0
 	uint8_t pulse = 30 + (uint8_t)((uint32_t)tri * 225 / 255);       // breathe between dim and full
@@ -240,10 +249,26 @@ void KeyboardLayoutChordLibrary::renderPads(RGB image[][kDisplayWidth + kSideBar
 	}
 }
 
+RequiredScaleMode KeyboardLayoutChordLibrary::requiredScaleMode() {
+	return chromaOn() ? RequiredScaleMode::Enabled : RequiredScaleMode::Undefined;
+}
+
+bool KeyboardLayoutChordLibrary::requestsContinuousRender() {
+	return chromaOn() && numSuggestions > 0;
+}
+
 void KeyboardLayoutChordLibrary::drawChordName(int16_t noteCode, const char* chordName, const char* voicingName) {
-	// Spell the root with flats or sharps to match the song's key (e.g. "Db" in F minor, not "C#").
-	const char* noteName =
-	    noteNameInKey(((noteCode % 12) + 12) % 12, effectivePreferFlats(getRootNote(), getScaleNotes()));
+	const char* noteName;
+	char stockName[3] = {0};
+	if (chromaOn()) {
+		// Spell the root with flats or sharps to match the song's key (e.g. "Db" in F minor, not "C#").
+		noteName = noteNameInKey(((noteCode % 12) + 12) % 12, effectivePreferFlats(getRootNote(), getScaleNotes()));
+	}
+	else {
+		int32_t isNatural = 1; // stock spelling: noteCodeToString's sharps
+		noteCodeToString(noteCode, stockName, &isNatural, false);
+		noteName = stockName;
+	}
 
 	char fullChordName[300];
 

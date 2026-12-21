@@ -83,6 +83,7 @@ public:
 	ArpeggiatorBase* getArp() override;
 	deluge::modulation::midi_fx::MidiFxChain* getMidiFx() override;
 	deluge::modulation::midi_fx::MidiFxSettings* getMidiFxSettings() override;
+	void dispatchMidiFxFlushNoteOffs(ArpReturnInstruction& instruction) override;
 	char const* getXMLTag() override { return "sound"; }
 	const char* getName() override { return name.get(); }
 

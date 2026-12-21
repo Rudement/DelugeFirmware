@@ -98,6 +98,11 @@ int32_t gatherKitClips(Song* song, Kit* kit, InstrumentClip** out, int32_t max) 
 /// the variation still has to come out of the split, or that variation's part is silently thrown away.
 bool drumHasNotesOnKit(Drum* drum, InstrumentClip** clips, int32_t numClips) {
 	for (int32_t m = 0; m < numClips; m++) {
+		// A pending overdub is a recording that has not started. It goes with the source Kit like every other Clip,
+		// but it is not a part, so it gets no Clip of its own in the new Kits (fix #19, review 5.3).
+		if (clips[m]->isPendingOverdub) {
+			continue;
+		}
 		NoteRow* noteRow = clips[m]->getNoteRowForDrum(drum);
 		if (noteRow && !noteRow->hasNoNotes()) {
 			return true;
@@ -402,12 +407,21 @@ int32_t performSplit(InstrumentClip* invoked) {
 	for (int32_t m = 0; m < numSrcClips && allocatedOk; m++) {
 		for (int32_t n = 0; n < numDrums && allocatedOk; n++) {
 
-			// No row for this Drum in this Clip means this variation simply has nothing to say about that Drum. The
+			// No notes for this Drum in this Clip means this variation simply has nothing to say about that Drum. The
 			// new Kit gets one fewer Clip; it does not get an empty one.
 			//
+			// "No notes", not "no row": a Kit Clip has a row for every Drum in the Kit whether or not anything is
+			// written on it, so testing for the row alone gave every new Kit a Clip per variation - 4 variations of a
+			// 12-row Kit made 48 Clips, most of them empty (fix #19, review 5.3). Pending overdubs are left out too:
+			// they are recordings that have not started, not parts.
+			//
 			// The clone will mirror its source's row order, so the source's index for this Drum is the clone's too.
+			if (srcClips[m]->isPendingOverdub) {
+				continue;
+			}
 			int32_t keepRow = -1;
-			if (!srcClips[m]->getNoteRowForDrum(drums[n], &keepRow) || keepRow < 0) {
+			NoteRow* srcRow = srcClips[m]->getNoteRowForDrum(drums[n], &keepRow);
+			if (!srcRow || keepRow < 0 || srcRow->hasNoNotes()) {
 				continue;
 			}
 
@@ -675,6 +689,13 @@ int32_t performSplit(InstrumentClip* invoked) {
 		// about to destroy.
 		song->setCurrentClip(firstCreatedClip);
 		song->setCurrentClip(firstCreatedClip);
+
+		// The source Kit is empty now - every Drum has moved out and its rows are gone - but it still has its preset
+		// name. Removing its last Clip deletes it only if it was never edited; an edited Kit (almost any tweak) is
+		// hibernated instead, and the preset browser offers hibernating Kits in place of the file on the card. Browse
+		// to that preset later and the hollow Kit came back instead of the real one (fix #11, review 5.1). It can't
+		// be undone (the undo log was cleared above) and has nothing worth keeping, so have it deleted outright.
+		srcKit->editedByUser = false;
 
 		for (int32_t m = 0; m < numSrcClips; m++) {
 			int32_t srcIndex = song->sessionClips.getIndexForClip(srcClips[m]);

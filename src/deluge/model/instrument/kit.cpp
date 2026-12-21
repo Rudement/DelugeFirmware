@@ -15,8 +15,14 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "playback/playback_handler.h"
 #include "model/instrument/kit.h"
+#include "model/instrument/elixir_roll.h"
+#include "modulation/automation/auto_param.h"
+#include "modulation/midi/midi_param_collection.h"
+#include "modulation/morph.h"
 #include "definitions_cxx.hpp"
+#include "dsp/elixir_adapter.h"
 #include "dsp/stereo_sample.h"
 #include "gui/ui/sound_editor.h"
 #include "gui/ui/ui.h"
@@ -28,6 +34,7 @@
 #include "io/midi/midi_device_manager.h"
 #include "io/midi/midi_engine.h"
 #include "memory/general_memory_allocator.h"
+#include "memory/memory_allocator_interface.h"
 #include "model/clip/instrument_clip.h"
 #include "model/drum/drum.h"
 #include "model/drum/gate_drum.h"
@@ -59,6 +66,12 @@ Kit::Kit() : Instrument(OutputType::KIT), drumsWithRenderingActive(sizeof(Drum*)
 }
 
 Kit::~Kit() {
+	if (lxrFxBus_ != nullptr) {
+		lxrFxBus_->~FxBus();
+		delugeDealloc(lxrFxBus_);
+		lxrFxBus_ = nullptr;
+	}
+
 	// Reset arpeggiator
 	arpeggiator.reset();
 
@@ -97,6 +110,115 @@ Drum* Kit::getPrevDrum(Drum* fromDrum) {
 	return thisDrum;
 }
 
+void Kit::applyLxrFx() {
+	if (lxrFxBus_ == nullptr) {
+		if (lxrFx.type == deluge::dsp::elixir::FxSettings::OFF) {
+			return; // nothing to run until a type is picked
+		}
+		void* memory = allocLowSpeed(sizeof(deluge::dsp::elixir::FxBus));
+		if (memory == nullptr) {
+			return;
+		}
+		lxrFxBus_ = new (memory) deluge::dsp::elixir::FxBus();
+	}
+	lxrFxBus_->apply(lxrFx);
+}
+
+namespace {
+constexpr uint8_t kLxrFxFormat = 1;
+constexpr int32_t kLxrFxStep = 64; ///< the LXR's control block: its modulators update once per block
+} // namespace
+
+void elixirKnobValues(ParamManager* paramManager, int32_t* out); // voice.cpp
+
+void Kit::modulateLxrFx(uint32_t clock) {
+	using deluge::dsp::elixir::Mod;
+	namespace ex = deluge::dsp::elixir;
+	// P1..P4 as set, then each modulator aimed at one (modNode_updateValue): orig + amount * bipolar value,
+	// clamped. Rows in kit order, modulators in slot order; the last one on a P wins, as on the LXR.
+	float value[4];
+	for (int32_t i = 0; i < 4; i++) {
+		value[i] = static_cast<float>(lxrFx.p[i]) / 127.f;
+	}
+	const auto bpm =
+	    static_cast<uint16_t>(std::clamp(currentSong != nullptr ? currentSong->calculateBPM() : 120.f, 1.f, 999.f));
+	for (Drum* drum = firstDrum; drum != nullptr; drum = drum->next) {
+		if (drum->type != DrumType::SOUND) {
+			continue;
+		}
+		auto* sound = static_cast<SoundDrum*>(drum);
+		if (!sound->isElixir()) {
+			continue;
+		}
+		const Source& source = sound->sources[0];
+		const ex::Patch& patch = source.elixirPatch;
+		bool any = false;
+		for (const Mod& m : patch.mods) {
+			any |= m.source != Mod::kOff && ex::isFxTarget(m.target);
+		}
+		if (!any) {
+			continue;
+		}
+		// The first LFO slot follows the Mod rate / depth gold knobs, as in the voice (Voice::knobLfoSlot).
+		int16_t knobRate = -1;
+		int16_t knobAmount = -1;
+		if (activeClip != nullptr) {
+			if (NoteRow* noteRow = static_cast<InstrumentClip*>(activeClip)->getNoteRowForDrum(drum)) {
+				int32_t knobs[6];
+				elixirKnobValues(&noteRow->paramManager, knobs);
+				ex::Controls c;
+				ex::applyKnobValues(c, knobs);
+				knobRate = c.lfoRate;
+				knobAmount = c.lfoAmount;
+			}
+		}
+		bool firstLfo = true;
+		for (Mod m : patch.mods) {
+			if (m.source == Mod::kLfo) {
+				if (firstLfo) {
+					if (knobRate >= 0) {
+						m.freq = static_cast<uint8_t>(std::min<int16_t>(knobRate, 127));
+					}
+					if (knobAmount >= 0) {
+						m.amount = static_cast<uint8_t>(std::min<int16_t>(knobAmount, 127));
+					}
+				}
+				firstLfo = false;
+			}
+			if (m.source == Mod::kOff || !ex::isFxTarget(m.target)) {
+				continue;
+			}
+			float val;
+			if (m.source == Mod::kVelocity) {
+				val = source.elixirTrigVelocity;
+			}
+			else {
+				const uint32_t inc = ex::lfoPhaseIncrement(m, bpm);
+				uint32_t blocks;
+				uint64_t start;
+				if (m.retrigger) {
+					// From the row's last hit, starting at the LFO's phase (lfo_retrigger).
+					blocks = (clock - source.elixirTrigClock) / static_cast<uint32_t>(kLxrFxStep);
+					start = static_cast<uint64_t>((m.offset / 127.f) * static_cast<float>(0xffffffff));
+				}
+				else {
+					// Free running since power-on, as the voice's own LFO.
+					blocks = clock / static_cast<uint32_t>(kLxrFxStep) + 1;
+					start = 0;
+				}
+				const uint64_t total = start + static_cast<uint64_t>(blocks) * inc;
+				val = ex::lfoShape(m.wave, static_cast<uint32_t>(total), static_cast<uint32_t>(total >> 32));
+			}
+			const int32_t p = m.target - static_cast<uint8_t>(ex::Target::FxP1);
+			const float orig = static_cast<float>(lxrFx.p[p]) / 127.f;
+			value[p] = std::clamp(orig + (m.amount / 127.f) * (val * 2.f - 1.f), 0.f, 1.f);
+		}
+	}
+	for (int32_t i = 0; i < 4; i++) {
+		lxrFxBus_->modulate(i, value[i]);
+	}
+}
+
 bool Kit::writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOnly, Song* song) {
 
 	Instrument::writeDataToFile(writer, clipForSavingOutputOnly, song);
@@ -119,6 +241,13 @@ bool Kit::writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOnly, Son
 	}
 
 	GlobalEffectableForClip::writeAttributesToFile(writer, clipForSavingOutputOnly == nullptr);
+
+	if (!(lxrFx == deluge::dsp::elixir::FxSettings{})) {
+		// Elixir's LXR FX slot: format byte, then the LXR's FX parameters in its own order.
+		uint8_t bytes[] = {kLxrFxFormat, lxrFx.type,     lxrFx.amount, lxrFx.p[0], lxrFx.p[1],     lxrFx.p[2],
+		                   lxrFx.p[3],   lxrFx.distType, lxrFx.ratio,  lxrFx.wave, lxrFx.delayType};
+		writer.writeAttributeHexBytes("lxrFx", bytes, sizeof(bytes));
+	}
 
 	writer.writeOpeningTagEnd();
 	// Attributes end
@@ -302,6 +431,23 @@ doReadDrum:
 			reader.match(']');
 			reader.exitTag("soundSources");
 		}
+		else if (!strcmp(tagName, "lxrFx")) {
+			uint8_t bytes[32];
+			const int32_t len = reader.readTagOrAttributeValueHexBytes(bytes, sizeof(bytes));
+			if (len >= 11 && bytes[0] >= 1) {
+				lxrFx.type = bytes[1];
+				lxrFx.amount = bytes[2];
+				for (int32_t i = 0; i < 4; i++) {
+					lxrFx.p[i] = bytes[3 + i];
+				}
+				lxrFx.distType = bytes[7];
+				lxrFx.ratio = bytes[8];
+				lxrFx.wave = bytes[9];
+				lxrFx.delayType = bytes[10];
+				applyLxrFx();
+			}
+			reader.exitTag("lxrFx");
+		}
 		else if (!strcmp(tagName, "selectedDrumIndex")) {
 			selectedDrumIndex = reader.readTagOrAttributeValueInt();
 			reader.exitTag("selectedDrumIndex");
@@ -437,6 +583,8 @@ void Kit::removeDrumFromKitArpeggiator(int32_t drumIndex) {
 }
 
 void Kit::removeDrum(Drum* drum) {
+	deluge::elixir_roll::forgetDrum(drum); // fix #8: a held stutter-knob roll on this row ends while the row still exists
+	morph.forget(drum); // fix #17: a new drum at this address must not inherit its Morph values
 	removeDrumFromLinkedList(drum);
 	drumRemoved(drum);
 }
@@ -539,6 +687,17 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
                                         bool shouldLimitDelayFeedback, bool isClipActive, int32_t pitchAdjust,
                                         int32_t amplitudeAtStart, int32_t amplitudeAtEnd) {
 	bool rendered = false;
+
+	// Elixir: rows set to "LXR FX" render into the LXR FX bus's input instead of straight into the kit.
+	deluge::dsp::elixir::FxBus* lxrFx =
+	    (lxrFxBus_ != nullptr && this->lxrFx.type != deluge::dsp::elixir::FxSettings::OFF) ? lxrFxBus_ : nullptr;
+	alignas(CACHE_LINE_SIZE) static StereoSample lxrFxInput[SSI_TX_BUFFER_NUM_SAMPLES];
+	const std::span<StereoSample> lxrFxSpan{lxrFxInput, globalEffectableBuffer.size()};
+	bool anyToLxrFx = false;
+	if (lxrFx != nullptr) {
+		std::fill(lxrFxSpan.begin(), lxrFxSpan.end(), StereoSample{0, 0});
+	}
+
 	// Render Drums. Traverse backwards, in case one stops rendering (removing itself from the list) as we render it
 	for (int32_t d = drumsWithRenderingActive.getNumElements() - 1; d >= 0; d--) {
 		Drum* thisDrum = (Drum*)drumsWithRenderingActive.getKeyAtIndex(d);
@@ -581,9 +740,42 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
 		ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
 		    modelStack->addNoteRow(noteRowIndex, thisNoteRow)->addOtherTwoThings(soundDrum, drumParamManager);
 
-		soundDrum->render(modelStackWithThreeMainThings, globalEffectableBuffer, reverbBuffer, sideChainHitPending,
-		                  reverbAmountAdjust, shouldLimitDelayFeedback, pitchAdjust,
+		const bool toLxrFx = lxrFx != nullptr && soundDrum->isElixir() && soundDrum->sources[0].elixirFxSend;
+		anyToLxrFx |= toLxrFx;
+		soundDrum->render(modelStackWithThreeMainThings, toLxrFx ? lxrFxSpan : globalEffectableBuffer, reverbBuffer,
+		                  sideChainHitPending, reverbAmountAdjust, shouldLimitDelayFeedback, pitchAdjust,
 		                  nullptr); // According to our volume, we tell Drums to send less reverb
+		rendered = true;
+	}
+
+	// The LXR FX bus works in the LXR's 16-bit scale; an Elixir row at its default level comes out of
+	// the row at about 2^(kOutShift - 2) times that (see elixir_adapter.cpp), so shifting by that in and out
+	// keeps the level where it was. It keeps running a while after the rows stop sending, so a delay rings out.
+	if (lxrFx != nullptr && (anyToLxrFx || lxrFxTail_ > 0)) {
+		// One bit more than kOutShift - 3, for the x1.414 on top of the shift, so the rows still fit the bus's 16 bits.
+		constexpr int32_t busShift = deluge::dsp::elixir::kOutShift - 2;
+		const auto n = static_cast<int32_t>(globalEffectableBuffer.size());
+		int16_t in16[2 * SSI_TX_BUFFER_NUM_SAMPLES];
+		int16_t out16[2 * SSI_TX_BUFFER_NUM_SAMPLES];
+		for (int32_t i = 0; i < n; i++) {
+			in16[2 * i] = static_cast<int16_t>(std::clamp<int32_t>(lxrFxInput[i].l >> busShift, -32768, 32767));
+			in16[2 * i + 1] = static_cast<int16_t>(std::clamp<int32_t>(lxrFxInput[i].r >> busShift, -32768, 32767));
+			out16[2 * i] = out16[2 * i + 1] = 0;
+		}
+		// In the LXR's 64-sample steps, each with its modulators (LFOs / velocity aimed at P1..P4) applied.
+		for (int32_t done = 0; done < n; done += kLxrFxStep) {
+			const int32_t step = std::min<int32_t>(kLxrFxStep, n - done);
+			modulateLxrFx(AudioEngine::audioSampleTimer + done);
+			lxrFx->process(in16 + 2 * done, out16 + 2 * done, step);
+		}
+		bool anyOut = false;
+		for (int32_t i = 0; i < n; i++) {
+			// (a fading delay can sit at a step or two from zero for good; that's silence)
+			anyOut |= std::abs(out16[2 * i]) > 2 || std::abs(out16[2 * i + 1]) > 2;
+			globalEffectableBuffer[i].l += static_cast<int32_t>(out16[2 * i]) << busShift;
+			globalEffectableBuffer[i].r += static_cast<int32_t>(out16[2 * i + 1]) << busShift;
+		}
+		lxrFxTail_ = (anyToLxrFx || anyOut) ? static_cast<int32_t>(kSampleRate) : lxrFxTail_ - n;
 		rendered = true;
 	}
 
@@ -601,17 +793,7 @@ bool Kit::renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStac
 				// No time to call the proper function and do error checking, sorry.
 				ParamCollectionSummary* patchedParamsSummary = &thisNoteRow->paramManager.summaries[1];
 
-				bool anyInterpolating = false;
-				if constexpr (deluge::modulation::params::kNumParams > 64) {
-					anyInterpolating = patchedParamsSummary->whichParamsAreInterpolating[0]
-					                   || patchedParamsSummary->whichParamsAreInterpolating[1]
-					                   || patchedParamsSummary->whichParamsAreInterpolating[2];
-				}
-				else {
-					anyInterpolating = patchedParamsSummary->whichParamsAreInterpolating[0]
-					                   || patchedParamsSummary->whichParamsAreInterpolating[1];
-				}
-				if (anyInterpolating) {
+				if (patchedParamsSummary->containsInterpolation()) {
 yesTickParamManager:
 					ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
 					    modelStack->addNoteRow(i, thisNoteRow)
@@ -624,44 +806,20 @@ yesTickParamManager:
 
 				// No time to call the proper function and do error checking, sorry.
 				ParamCollectionSummary* unpatchedParamsSummary = &thisNoteRow->paramManager.summaries[0];
-				if constexpr (params::UNPATCHED_SOUND_MAX_NUM > 32) {
-					if (unpatchedParamsSummary->whichParamsAreInterpolating[0]
-					    || unpatchedParamsSummary->whichParamsAreInterpolating[1]) {
-						goto yesTickParamManager;
-					}
-				}
-				else {
-					if (unpatchedParamsSummary->whichParamsAreInterpolating[0]) {
-						goto yesTickParamManager;
-					}
+				if (unpatchedParamsSummary->containsInterpolation()) {
+					goto yesTickParamManager;
 				}
 
 				// No time to call the proper function and do error checking, sorry.
 				ParamCollectionSummary* patchCablesSummary = &thisNoteRow->paramManager.summaries[2];
-				if constexpr (kMaxNumPatchCables > 32) {
-					if (patchCablesSummary->whichParamsAreInterpolating[0]
-					    || patchCablesSummary->whichParamsAreInterpolating[1]) {
-						goto yesTickParamManager;
-					}
-				}
-				else {
-					if (patchCablesSummary->whichParamsAreInterpolating[0]) {
-						goto yesTickParamManager;
-					}
+				if (patchCablesSummary->containsInterpolation()) {
+					goto yesTickParamManager;
 				}
 
 				// No time to call the proper function and do error checking, sorry.
 				ParamCollectionSummary* expressionParamsSummary = &thisNoteRow->paramManager.summaries[3];
-				if constexpr (kNumExpressionDimensions > 32) {
-					if (expressionParamsSummary->whichParamsAreInterpolating[0]
-					    || expressionParamsSummary->whichParamsAreInterpolating[1]) {
-						goto yesTickParamManager;
-					}
-				}
-				else {
-					if (expressionParamsSummary->whichParamsAreInterpolating[0]) {
-						goto yesTickParamManager;
-					}
+				if (expressionParamsSummary->containsInterpolation()) {
+					goto yesTickParamManager;
 				}
 				// Was that right? Until Jan 2022 I didn't have it checking for expression params automation here for
 				// some reason...
@@ -814,15 +972,22 @@ void Kit::renderNonAudioArpPostOutput(std::span<StereoSample> output) {
 
 		NonAudioDrum* nonAudioDrum = (NonAudioDrum*)thisNoteRow->drum;
 
-		if (nonAudioDrum->arpSettings.mode != ArpMode::OFF) {
-			uint32_t gateThreshold = (uint32_t)nonAudioDrum->arpSettings.gate + 2147483648;
-			uint32_t phaseIncrement = nonAudioDrum->arpSettings.getPhaseIncrement(
-			    getFinalParameterValueExp(paramNeutralValues[deluge::modulation::params::GLOBAL_ARP_RATE],
-			                              cableToExpParamShortcut(nonAudioDrum->arpSettings.rate)));
-
+		// Review 2.4: a Retrig roll runs on this axis whether or not the drum arp is on. It only
+		// rolled with the arp on, so a hit left its first repeat's note on until the next hit.
+		const bool drumArpOn = nonAudioDrum->arpSettings.mode != ArpMode::OFF;
+		if (!drumArpOn && !nonAudioDrum->midiFx.wantsRender()) {
+			continue;
+		}
+		{
 			ArpReturnInstruction instruction;
-			nonAudioDrum->arpeggiator.render(&nonAudioDrum->arpSettings, &instruction, output.size(), gateThreshold,
-			                                 phaseIncrement);
+			if (drumArpOn) {
+				uint32_t gateThreshold = (uint32_t)nonAudioDrum->arpSettings.gate + 2147483648;
+				uint32_t phaseIncrement = nonAudioDrum->arpSettings.getPhaseIncrement(
+				    getFinalParameterValueExp(paramNeutralValues[deluge::modulation::params::GLOBAL_ARP_RATE],
+				                              cableToExpParamShortcut(nonAudioDrum->arpSettings.rate)));
+				nonAudioDrum->arpeggiator.render(&nonAudioDrum->arpSettings, &instruction, output.size(),
+				                                 gateThreshold, phaseIncrement);
+			}
 
 			// MIDI FX on the free-running axis for this drum. SoundDrums get this for free through
 			// Sound::render; non-audio drums are rendered here instead, so the seam has to be
@@ -1283,7 +1448,10 @@ int32_t Kit::doTickForwardForArp(ModelStack* modelStack, int32_t currentPos) {
 			// to hang settings on. Same ordering as everywhere else: time axis, then note-event
 			// axis, then dispatch.
 			deluge::modulation::midi_fx::MidiFxContext drumFxContext{
-			    .settings = &drum->midiFxSettings, .arpIsOn = !ArpeggiatorBase::arpIsOff(&drum->arpSettings)};
+			    .settings = &drum->midiFxSettings,
+			    .arpIsOn = !ArpeggiatorBase::arpIsOff(&drum->arpSettings),
+			    .reversed = reversed, // review 2.3
+			    .songTick = playbackHandler.lastSwungTickActioned};
 			if (!drum->midiFx.isEmpty()) {
 				const int32_t ticksTilNextFxEventThisDrum =
 				    drum->midiFx.tick(drumFxContext, currentPosThisRow, instruction);
@@ -1961,6 +2129,12 @@ void Kit::stopAnyAuditioning(ModelStack* modelStack) {
 			endAuditioningForDrum(modelStackWithNoteRow, thisDrum);
 		}
 	}
+
+	// Review 2.6: same as MelodicInstrument::stopAnyAuditioning. A song change (doSongSwap) reaches kits
+	// only through here, and the kit MIDI / gate rows' Gate Time, Delay and Retrig notes were left on.
+	for (Drum* thisDrum = firstDrum; thisDrum; thisDrum = thisDrum->next) {
+		thisDrum->flushMidiFx();
+	}
 }
 
 bool Kit::isAnyAuditioningHappening() {
@@ -2007,11 +2181,14 @@ void Kit::beginAuditioningforDrum(ModelStackWithNoteRow* modelStack, Drum* drum,
 	ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
 	    modelStack->addOtherTwoThings(drum->toModControllable(), paramManagerForDrum);
 
-	noteOnPreKitArp(modelStackWithThreeMainThings, drum, velocity, mpeValues, fromMIDIChannel);
-
+	// Mark the drum auditioned BEFORE the note-on, not after: the MIDI-out paths (MIDIDrum::noteOnPostArp, and a sound
+	// row's SOUND > MIDI > CHANNEL) read this flag at the note-on to tell a live hit from a sequenced one. Set after,
+	// a held pad was recorded as the clip's note and the Rudement stop sweep cut it on Stop / clip mute / clip switch.
 	if (!activeClip || ((InstrumentClip*)activeClip)->allowNoteTails(modelStack)) {
 		drum->auditioned = true;
 	}
+
+	noteOnPreKitArp(modelStackWithThreeMainThings, drum, velocity, mpeValues, fromMIDIChannel);
 
 	drum->lastMIDIChannelAuditioned = fromMIDIChannel;
 }
@@ -2103,6 +2280,29 @@ ModelStackWithAutoParam* Kit::getModelStackWithParamForKitRow(ModelStackWithTime
                                                               int32_t paramID, params::Kind paramKind,
                                                               bool useMenuStack) {
 	ModelStackWithAutoParam* modelStackWithParam = nullptr;
+
+	// MIDI Row Knobs: a MIDI row with knob CCs has one automation lane per knob (paramId = knob index).
+	if (paramKind == deluge::modulation::params::Kind::MIDI && !useMenuStack) {
+		MIDIDrum* midiDrum = MIDIDrum::automationViewRow(clip, false);
+		if (midiDrum == nullptr || midiDrum != selectedDrum || paramID < 0 || paramID >= MIDIDrum::kNumGoldKnobs
+		    || midiDrum->knobCC[paramID] == MIDIDrum::kNoKnobCC) {
+			return nullptr;
+		}
+		ModelStackWithNoteRow* modelStackWithNoteRow = ((InstrumentClip*)clip)->getNoteRowForSelectedDrum(modelStack);
+		NoteRow* noteRow = modelStackWithNoteRow->getNoteRowAllowNull();
+		ParamManagerForTimeline* knobParams = noteRow ? noteRow->getOrCreateKnobParams() : nullptr;
+		MIDIParamCollection* knobs = MIDIDrum::rowKnobCollection(knobParams);
+		if (knobs == nullptr) {
+			return nullptr;
+		}
+		ModelStackWithParamId* withId = modelStackWithNoteRow->addOtherTwoThings(midiDrum, knobParams)
+		                                    ->addParamCollectionAndId(knobs, &knobParams->summaries[0], paramID);
+		modelStackWithParam = knobs->getAutoParamFromId(withId, true);
+		if (modelStackWithParam->autoParam && !modelStackWithParam->autoParam->isAutomated()) {
+			modelStackWithParam->autoParam->currentValue = MIDIDrum::knobValueToParamValue(midiDrum->knobValue[paramID]);
+		}
+		return modelStackWithParam;
+	}
 
 	if (selectedDrum && selectedDrum->type == DrumType::SOUND) { // no automation for MIDI or CV kit drum types
 

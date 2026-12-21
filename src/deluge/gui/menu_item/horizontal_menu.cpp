@@ -643,7 +643,16 @@ double HorizontalMenu::calcNextKnobSpeed(int8_t offset) {
 
 void HorizontalMenu::handleItemAction(MenuItem* menuItem) {
 	if (!menuItem->isSubmenu() && !menuItem->allowToBeginSessionFromHorizontalMenu()) {
-		menuItem->selectButtonPress();
+		// An item that leads to a menu of its own (OSC type on DX7 / Bouls / Elixir) says so by
+		// returning it -- follow it, as SELECT does, rather than dropping it.
+		MenuItem* next = menuItem->selectButtonPress();
+		if (next != nullptr && next != NO_NAVIGATION && next != menuItem && next->isSubmenu()
+		    && next->checkPermissionToBeginSession(soundEditor.currentModControllable, soundEditor.currentSourceIndex,
+		                                           &soundEditor.currentMultiRange)
+		           != MenuPermission::NO) {
+			soundEditor.enterSubmenu(next);
+			return;
+		}
 		return displayNotification(menuItem);
 	}
 

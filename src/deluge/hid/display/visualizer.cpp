@@ -44,10 +44,17 @@ namespace deluge::hid::display {
 // ---------------------------------------------------------------------------- mode
 
 uint32_t Visualizer::getMode() {
+	const uint32_t saved = runtimeFeatureSettings.get(RuntimeFeatureSettingType::Visualizer);
+	// OFF in Community Features is off, whatever a hotkey picked before: no drawing, no capture, no
+	// buttons taken over, and Priority has nothing to give priority to. The hotkey override only
+	// chooses between modes while the Visualizer is on.
+	if (saved == RuntimeFeatureStateVisualizer::VisualizerOff) {
+		return RuntimeFeatureStateVisualizer::VisualizerOff;
+	}
 	if (session_visualizer_mode != RuntimeFeatureStateVisualizer::VisualizerOff) {
 		return session_visualizer_mode;
 	}
-	return runtimeFeatureSettings.get(RuntimeFeatureSettingType::Visualizer);
+	return saved;
 }
 
 void Visualizer::setSessionMode(uint32_t mode) {
@@ -120,7 +127,9 @@ bool Visualizer::modeNeedsAudio(uint32_t mode) {
 // ---------------------------------------------------------------------------- state
 
 bool Visualizer::hasPriority() {
-	return runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::VisualizerPriority);
+	// With the Visualizer OFF its Priority item is hidden, so it must not keep popups, knob readouts and
+	// the tempo off the screen either.
+	return runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::VisualizerPriority) && isEnabled();
 }
 
 bool Visualizer::isEnabled() {

@@ -18,6 +18,7 @@
 #include "model/voice/voice_unison_part_source.h"
 #include "dsp/dx/dx7note.h"
 #include "dsp/dx/engine.h"
+#include "dsp/elixir_adapter.h"
 #include "dsp/plaits_adapter.h"
 #include "memory/general_memory_allocator.h"
 #include "model/sample/sample_cache.h"
@@ -36,7 +37,7 @@ VoiceUnisonPartSource::~VoiceUnisonPartSource() {
 
 bool VoiceUnisonPartSource::noteOn(Voice* voice, Source* source, VoiceSamplePlaybackGuide* guide, uint32_t samplesLate,
                                    uint32_t oscRetriggerPhase, bool resetEverything, SynthMode synthMode,
-                                   uint8_t velocity) {
+                                   uint8_t velocity, const int32_t* elixirKnobs) {
 
 	if (synthMode != SynthMode::FM && source->oscType == OscType::SAMPLE) {
 
@@ -102,6 +103,31 @@ bool VoiceUnisonPartSource::noteOn(Voice* voice, Source* source, VoiceSamplePlay
 
 		plaitsVoice->init(voice->noteCodeAfterArpeggiation, velocity);
 	}
+	// Same contract again. (A kit row in the default AUTO polyphony frees the old voice before the
+	// next hit, so each hit normally gets a fresh one; a voice restarted in place, which is what the
+	// LXR does, would attack from wherever its amp envelope was.)
+	else if (synthMode != SynthMode::FM && source->oscType == OscType::ELIXIR) {
+		if (!elixirVoice) {
+			elixirVoice = deluge::dsp::elixir::solicitVoice();
+			if (!elixirVoice) {
+				return false;
+			}
+		}
+		namespace params = deluge::modulation::params;
+		auto controls =
+		    deluge::dsp::elixir::controlsFromParams(voice->paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH],
+		                                            voice->paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX]);
+		controls.clock = AudioEngine::audioSampleTimer;
+		controls.bpm =
+		    static_cast<uint16_t>(std::clamp(currentSong != nullptr ? currentSong->calculateBPM() : 120.f, 1.f, 999.f));
+		if (elixirKnobs != nullptr) {
+			deluge::dsp::elixir::applyKnobValues(controls, elixirKnobs);
+		}
+		elixirVoice->trigger(source->elixirPatch, controls,
+		                     static_cast<uint8_t>(std::clamp<int32_t>(velocity, 1, 127)));
+		source->elixirTrigClock = controls.clock;
+		source->elixirTrigVelocity = static_cast<float>(std::clamp<int32_t>(velocity, 1, 127)) / 127.f;
+	}
 	else {
 		if (oscRetriggerPhase != 0xFFFFFFFF) {
 			oscPos = getOscInitialPhaseForZero(source->oscType) + oscRetriggerPhase;
@@ -131,6 +157,11 @@ void VoiceUnisonPartSource::unassign(bool deletingSong) {
 	if (plaitsVoice != nullptr) {
 		plaitsEngine->plaitsVoiceUnassigned(plaitsVoice);
 		plaitsVoice = nullptr;
+	}
+
+	if (elixirVoice != nullptr) {
+		deluge::dsp::elixir::voiceUnassigned(elixirVoice);
+		elixirVoice = nullptr;
 	}
 
 	if (livePitchShifter != nullptr) {

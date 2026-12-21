@@ -91,6 +91,9 @@ extern uint8_t usbAudioReturnPair;
 extern uint8_t usbAudioReturnLevel;
 extern uint8_t usbAudioCompensationMs;
 extern uint8_t usbAudioOutLevel;
+/// The USB Audio switch (Community Features > Rudement upgrades), as saved. The USB layout is chosen from it once, at
+/// power-on (see USBAudioStream::active()), so a change takes effect at the next restart.
+extern bool usbAudioEnabled;
 
 extern ThresholdRecordingMode defaultThresholdRecordingMode;
 

@@ -41,7 +41,6 @@
 #include "gui/menu_item/cv/submenu.h"
 #include "gui/menu_item/cv/transpose.h"
 #include "gui/menu_item/cv/volts.h"
-#include "gui/menu_item/cv_output/routing.h"
 #include "gui/menu_item/defaults/accessibility_menu_highlighting.h"
 #include "gui/menu_item/defaults/bend_range.h"
 #include "gui/menu_item/defaults/favourites_layout.h"
@@ -70,7 +69,9 @@
 #include "gui/menu_item/dx/engine_select.h"
 #include "gui/menu_item/dx/global_params.h"
 #include "gui/menu_item/edit_name.h"
+#include "gui/menu_item/elixir/elixir.h"
 #include "gui/menu_item/envelope/envelope_menu.h"
+#include "gui/menu_item/envelope/extras.h"
 #include "gui/menu_item/envelope/segment.h"
 #include "gui/menu_item/eq/eq_freq_param.h"
 #include "gui/menu_item/eq/eq_gain_param.h"
@@ -94,6 +95,7 @@
 #include "gui/menu_item/key_range.h"
 #include "gui/menu_item/keyboard/layout.h"
 #include "gui/menu_item/kit/split.h"
+#include "gui/menu_item/lfo/phase.h"
 #include "gui/menu_item/lfo/sync.h"
 #include "gui/menu_item/lfo/type.h"
 #include "gui/menu_item/master_transpose.h"
@@ -120,6 +122,7 @@
 #include "gui/menu_item/midi/program.h"
 #include "gui/menu_item/midi/receive_clock.h"
 #include "gui/menu_item/midi/send_clock.h"
+#include "gui/menu_item/midi/clock_out_offset.h"
 #include "gui/menu_item/midi/sound/channel.h"
 #include "gui/menu_item/midi/sound/note_for_drum.h"
 #include "gui/menu_item/midi/sub.h"
@@ -1149,50 +1152,6 @@ PLACE_SDRAM_BSS midi::sound::OutputMidiChannel outputMidiChannelMenu{STRING_FOR_
 PLACE_SDRAM_BSS midi::sound::OutputMidiNoteForDrum outputMidiNoteForDrumMenu{STRING_FOR_NOTE, STRING_FOR_NOTE};
 PLACE_SDRAM_BSS Submenu outputMidiSubmenu{STRING_FOR_MIDI, {&outputMidiChannelMenu, &outputMidiNoteForDrumMenu}};
 
-// CV aux sends -------------------------------------------------------------------------
-
-// The per-Clip send amounts. Real params, so they are automatable, LEARN-able and
-// assignable to a gold knob, and they live wherever the Clip's other params do. Visible on
-// every model -- see cvSendMenusVisible(); whether the sockets can carry the audio is a
-// separate question from whether the params can be edited.
-//
-// The menu changes shape with SPLT, because the rig does. One stereo destination gets one
-// level and takes its placement from the clip's own pan; two mono destinations are two
-// separate aux buses and get a level each. Either way it is two knob-able controls, plus
-// MAIN, which is a toggle and never competes for a knob.
-PLACE_SDRAM_BSS cv_output::MainToggle cvMainMenu{STRING_FOR_CLIP_OUTPUT_MAIN, STRING_FOR_CLIP_OUTPUT_MAIN};
-PLACE_SDRAM_BSS cv_output::SendWhenSplit cvSendMenu{STRING_FOR_CV_SEND, STRING_FOR_CV_SEND, params::UNPATCHED_CV1_SEND};
-PLACE_SDRAM_BSS cv_output::SendWhenNotSplit cv1SendMenu{STRING_FOR_CV1_SEND, STRING_FOR_CV1_SEND,
-                                                        params::UNPATCHED_CV1_SEND};
-PLACE_SDRAM_BSS cv_output::SendWhenNotSplit cv2SendMenu{STRING_FOR_CV2_SEND, STRING_FOR_CV2_SEND,
-                                                        params::UNPATCHED_CV2_SEND};
-
-// Two instances over the same items, differing only in where they may show. auxSendsMenu
-// goes on the Kit-global and Audio Clip roots, where the params resolve to the track-wide
-// store the capture can actually isolate. auxSendsSoundMenu goes on the Sound root, which
-// doubles as the Drum editor, and hides itself there.
-PLACE_SDRAM_BSS cv_output::LevelSubmenu auxSendsMenu{
-    STRING_FOR_AUX,
-    STRING_FOR_AUX,
-    {
-        &cvSendMenu,
-        &cv1SendMenu,
-        &cv2SendMenu,
-        &cvMainMenu,
-    },
-};
-
-PLACE_SDRAM_BSS cv_output::SendsSubmenu auxSendsSoundMenu{
-    STRING_FOR_AUX,
-    STRING_FOR_AUX,
-    {
-        &cvSendMenu,
-        &cv1SendMenu,
-        &cv2SendMenu,
-        &cvMainMenu,
-    },
-};
-
 // MIDIInstrument menu ----------------------------------------------------------------------
 PLACE_SDRAM_BSS midi::device_definition::Linked midiDeviceLinkedMenu{
     STRING_FOR_MIDI_DEVICE_DEFINITION_LINKED,
@@ -1861,6 +1820,11 @@ PLACE_SDRAM_BSS midi::SendClock send_clock_menu{STRING_FOR_OUTPUT, STRING_FOR_MI
                                                 playbackHandler.midiOutClockEnabled};
 PLACE_SDRAM_BSS midi::ReceiveClock receive_clock_menu{STRING_FOR_INPUT, STRING_FOR_MIDI_CLOCK_IN,
                                                       playbackHandler.midiInClockEnabled};
+PLACE_SDRAM_BSS midi::ClockOutOffset clockOutOffsetMenu{STRING_FOR_MIDI_CLOCK_OUT_OFFSET,
+                                                         STRING_FOR_MIDI_CLOCK_OUT_OFFSET};
+PLACE_SDRAM_BSS ToggleBool clockOutWhenSyncedMenu{STRING_FOR_MIDI_CLOCK_OUT_WHEN_SYNCED,
+                                                  STRING_FOR_MIDI_CLOCK_OUT_WHEN_SYNCED,
+                                                  playbackHandler.midiOutClockWhenSynced};
 PLACE_SDRAM_BSS ToggleBool tempoMagnitudeMatchingMenu{STRING_FOR_TEMPO_MAGNITUDE_MATCHING,
                                                       STRING_FOR_TEMPO_MAGNITUDE_MATCHING,
                                                       playbackHandler.tempoMagnitudeMatchingEnabled};
@@ -1875,8 +1839,10 @@ PLACE_SDRAM_BSS Submenu midiClockMenu{
     STRING_FOR_MIDI_CLOCK,
     {
         &send_clock_menu,
+        &clockOutWhenSyncedMenu,
         &receive_clock_menu,
         &tempoMagnitudeMatchingMenu,
+        &clockOutOffsetMenu,
     },
 };
 PLACE_SDRAM_BSS Submenu midiMenu{
@@ -2257,7 +2223,6 @@ PLACE_SDRAM_BSS Submenu soundEditorRootMenu{
         &patchCablesMenu,
         &sequenceDirectionMenu,
         &outputMidiSubmenu,
-        &auxSendsSoundMenu,
         &usbRoutingMenu,
     },
 };
@@ -2460,7 +2425,6 @@ PLACE_SDRAM_BSS menu_item::Submenu soundEditorRootMenuAudioClip{
         &audioClipSampleMenu,
         &audioClipAttackMenu,
         &priorityMenu,
-        &auxSendsMenu,
         &usbRoutingMenu,
     },
 };
@@ -2623,101 +2587,13 @@ PLACE_SDRAM_BSS menu_item::Submenu soundEditorRootMenuKitGlobalFX{
         // root the sound editor opens in that mode, and no amount of making the items kit-aware
         // helps if the menu they live in was never in the list.
         &midiFxMenu,
+        // Elixir kits: the LXR-02's FX slot (hidden on kits without an Elixir row).
+        &deluge::gui::menu_item::elixir::elixirKitFxMenu,
         &audioCompMenu,
         &globalFiltersMenu,
         &globalFXMenu,
         &globalSidechainMenu,
-        // Kit-wide, the only level the capture can isolate. The per-Drum copies of the same
-        // shared params exist but are hidden -- see SendsSubmenu.
-        &auxSendsMenu,
         &usbRoutingMenu,
-    },
-};
-
-// CV audio outputs ------------------------------------------------------------
-// Routing is no longer a menu of its own: the sends in AUX decide where a Clip's audio
-// goes, and MAIN sits beside them. targetClip survives only because the header still
-// exposes it.
-namespace deluge::gui::menu_item::cv_output {
-Clip* targetClip = nullptr;
-}
-
-// SETTINGS > AUX. The socket levels and the split are global, and deliberately not inside
-// SETTINGS > CV, which is about pitch voltages and would be confusing to mix with this.
-PLACE_SDRAM_BSS cv_output::Level cvOutputLevel1Menu{STRING_FOR_OUTPUT_LEVEL_CV1, STRING_FOR_OUTPUT_LEVEL_CV1, 0};
-PLACE_SDRAM_BSS cv_output::Level cvOutputLevel2Menu{STRING_FOR_OUTPUT_LEVEL_CV2, STRING_FOR_OUTPUT_LEVEL_CV2, 1};
-PLACE_SDRAM_BSS cv_output::SplitToggle cvStereoSplitMenu{STRING_FOR_CLIP_OUTPUT_STEREO_SPLIT,
-                                                         STRING_FOR_CLIP_OUTPUT_STEREO_SPLIT};
-
-// SETTINGS > AUX > STATS. Diagnostics for the shared-bus handover, read-only. Kept out of the
-// Community Features gate on purpose -- see cv_output::Stat.
-PLACE_SDRAM_BSS cv_output::Stat cvStatStartsMenu{STRING_FOR_AUX_STAT_STARTS, STRING_FOR_AUX_STAT_STARTS,
-                                                 deluge::processing::engines::CvStat::Starts};
-PLACE_SDRAM_BSS cv_output::Stat cvStatStopsMenu{STRING_FOR_AUX_STAT_STOPS, STRING_FOR_AUX_STAT_STOPS,
-                                                deluge::processing::engines::CvStat::Stops};
-PLACE_SDRAM_BSS cv_output::Stat cvStatYieldsMenu{STRING_FOR_AUX_STAT_YIELDS, STRING_FOR_AUX_STAT_YIELDS,
-                                                 deluge::processing::engines::CvStat::Yields};
-PLACE_SDRAM_BSS cv_output::Stat cvStatTakeBacksMenu{STRING_FOR_AUX_STAT_TAKEBACKS, STRING_FOR_AUX_STAT_TAKEBACKS,
-                                                    deluge::processing::engines::CvStat::TakeBacks};
-PLACE_SDRAM_BSS cv_output::Stat cvStatPumpWrittenMenu{STRING_FOR_AUX_STAT_WRITTEN, STRING_FOR_AUX_STAT_WRITTEN,
-                                                      deluge::processing::engines::CvStat::PumpWritten};
-PLACE_SDRAM_BSS cv_output::Stat cvStatPumpDroppedMenu{STRING_FOR_AUX_STAT_DROPPED, STRING_FOR_AUX_STAT_DROPPED,
-                                                      deluge::processing::engines::CvStat::PumpDropped};
-PLACE_SDRAM_BSS cv_output::Stat cvStatResyncsMenu{STRING_FOR_AUX_STAT_RESYNCS, STRING_FOR_AUX_STAT_RESYNCS,
-                                                  deluge::processing::engines::CvStat::Resyncs};
-PLACE_SDRAM_BSS cv_output::Stat cvStatDmaStallsMenu{STRING_FOR_AUX_STAT_STALLS, STRING_FOR_AUX_STAT_STALLS,
-                                                    deluge::processing::engines::CvStat::DmaStalls};
-PLACE_SDRAM_BSS cv_output::Stat cvStatYieldedNowMenu{STRING_FOR_AUX_STAT_YIELDED_NOW, STRING_FOR_AUX_STAT_YIELDED_NOW,
-                                                     deluge::processing::engines::CvStat::YieldedNow};
-PLACE_SDRAM_BSS cv_output::Stat cvStatAdvanceMenu{STRING_FOR_AUX_STAT_ADVANCE, STRING_FOR_AUX_STAT_ADVANCE,
-                                                  deluge::processing::engines::CvStat::AdvancePerWindowX10};
-PLACE_SDRAM_BSS cv_output::Stat cvStatEmitMenu{STRING_FOR_AUX_STAT_EMIT, STRING_FOR_AUX_STAT_EMIT,
-                                               deluge::processing::engines::CvStat::EmitPerWindowX10};
-PLACE_SDRAM_BSS cv_output::Stat cvStatSpiMenu{STRING_FOR_AUX_STAT_SPI, STRING_FOR_AUX_STAT_SPI,
-                                              deluge::processing::engines::CvStat::SpiStatusBits};
-PLACE_SDRAM_BSS cv_output::Stat cvStatLeadMenu{STRING_FOR_AUX_STAT_LEAD, STRING_FOR_AUX_STAT_LEAD,
-                                               deluge::processing::engines::CvStat::LeadNow};
-PLACE_SDRAM_BSS cv_output::Stat cvStatChanMenu{STRING_FOR_AUX_STAT_CHAN, STRING_FOR_AUX_STAT_CHAN,
-                                               deluge::processing::engines::CvStat::DmaChannelStatus};
-PLACE_SDRAM_BSS cv_output::Stat cvStatOledChanMenu{STRING_FOR_AUX_STAT_OLEDCHAN, STRING_FOR_AUX_STAT_OLEDCHAN,
-                                                   deluge::processing::engines::CvStat::OledChannelStatus};
-PLACE_SDRAM_BSS cv_output::Stat cvStatSpiLiveMenu{STRING_FOR_AUX_STAT_SPILIVE, STRING_FOR_AUX_STAT_SPILIVE,
-                                                  deluge::processing::engines::CvStat::SpiStatusLive};
-PLACE_SDRAM_BSS cv_output::Stat cvStatTendMenu{STRING_FOR_AUX_STAT_TEND, STRING_FOR_AUX_STAT_TEND,
-                                               deluge::processing::engines::CvStat::TendSeen};
-
-PLACE_SDRAM_BSS cv_output::StatsSubmenu auxStatsMenu{
-    STRING_FOR_AUX_STATS,
-    STRING_FOR_AUX_STATS,
-    {
-        &cvStatStartsMenu,
-        &cvStatStopsMenu,
-        &cvStatYieldsMenu,
-        &cvStatTakeBacksMenu,
-        &cvStatPumpWrittenMenu,
-        &cvStatPumpDroppedMenu,
-        &cvStatResyncsMenu,
-        &cvStatDmaStallsMenu,
-        &cvStatYieldedNowMenu,
-        &cvStatAdvanceMenu,
-        &cvStatEmitMenu,
-        &cvStatSpiMenu,
-        &cvStatLeadMenu,
-        &cvStatChanMenu,
-        &cvStatOledChanMenu,
-        &cvStatSpiLiveMenu,
-        &cvStatTendMenu,
-    },
-};
-
-PLACE_SDRAM_BSS cv_output::LevelSubmenu outputLevelMenu{
-    STRING_FOR_AUX,
-    STRING_FOR_AUX,
-    {
-        &cvOutputLevel1Menu,
-        &cvOutputLevel2Menu,
-        &cvStereoSplitMenu,
-        &auxStatsMenu,
     },
 };
 
@@ -2775,7 +2651,7 @@ PLACE_SDRAM_BSS usb_audio::ReturnLevel usbAudioReturnLevelMenu{STRING_FOR_USB_RE
 PLACE_SDRAM_BSS usb_audio::Compensation usbAudioCompensationMenu{STRING_FOR_USB_COMPENSATION,
                                                                  STRING_FOR_USB_COMPENSATION};
 
-PLACE_SDRAM_BSS Submenu usbAudioSettingsMenu{
+PLACE_SDRAM_BSS usb_audio::RoutingSubmenu usbAudioSettingsMenu{
     STRING_FOR_USB_AUDIO,
     STRING_FOR_USB_AUDIO,
     {
@@ -2793,7 +2669,6 @@ PLACE_SDRAM_BSS Submenu settingsRootMenu{
         &settingsActionsSubmenu,
         &cvSelectionMenu,
         &gateSelectionMenu,
-        &outputLevelMenu,
         &usbAudioSettingsMenu,
         &triggerClockMenu,
         &midiMenu,
@@ -2920,7 +2795,7 @@ PLACE_SDRAM_BSS deluge::vector<HorizontalMenu*> horizontalMenusChainForSound = {
 };
 
 PLACE_SDRAM_BSS deluge::vector<HorizontalMenu*> horizontalMenusChainForKit = {
-	&kitClipMasterMenu,
+	&kitClipMasterMenu, &deluge::gui::menu_item::elixir::elixirKitFxPage,
 	&globalFiltersMenuGroup, &globalEQMenu, &globalModFXMenu,
 	&globalReverbMenuGroup, &globalDelayMenu, &globalDistortionMenu,
 	&globalSidechainMenu, &audioCompMenu, &stutterMenu,

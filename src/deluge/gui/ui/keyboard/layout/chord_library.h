@@ -47,9 +47,10 @@ public:
 	// Chord library is inherently scale-based (diatonic chords, the suggestion brain), so it requires
 	// scale mode — this keeps your key on entry, lights the scale LED, and stops the scale button from
 	// toggling it off and re-entering at the default root (which read as "resets to C").
-	RequiredScaleMode requiredScaleMode() override { return RequiredScaleMode::Enabled; }
+	// Only with Chord names on (fix #25); Off leaves scale mode to the user, as stock.
+	RequiredScaleMode requiredScaleMode() override;
 	// Keep re-rendering while suggestions are showing, so they pulse.
-	bool requestsContinuousRender() override { return numSuggestions > 0; }
+	bool requestsContinuousRender() override;
 
 protected:
 	bool allowSidebarType(ColumnControlFunction sidebarType) override;

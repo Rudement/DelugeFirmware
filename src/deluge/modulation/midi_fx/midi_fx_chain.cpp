@@ -67,4 +67,19 @@ bool MidiFxChain::flush(const MidiFxContext& context, ArpReturnInstruction& inst
 	return moreToDo;
 }
 
+bool MidiFxChain::wantsRender() const {
+	for (size_t i = 0; i < count_; i++) {
+		if (effects_[i]->wantsRender()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void MidiFxChain::onNoteOnDispatched(const ArpNote& note) {
+	for (size_t i = 0; i < count_; i++) {
+		effects_[i]->onNoteOnDispatched(note);
+	}
+}
+
 } // namespace deluge::modulation::midi_fx

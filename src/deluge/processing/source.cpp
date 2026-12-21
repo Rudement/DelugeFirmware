@@ -205,7 +205,9 @@ void Source::doneReadingFromFile(Sound* sound) {
 		oscType = OscType::SINE;
 	}
 	else if (synthMode == SynthMode::RINGMOD) {
-		oscType = std::min(oscType, kLastRingmoddableOscType);
+		if (!isRingModdableOscType(oscType)) {
+			oscType = kLastRingmoddableOscType;
+		}
 	}
 
 	bool isActualSampleOscillator = (synthMode != SynthMode::FM && oscType == OscType::SAMPLE);

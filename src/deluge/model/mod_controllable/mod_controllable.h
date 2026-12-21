@@ -49,6 +49,14 @@ public:
 	getParamFromModEncoder(int32_t whichModEncoder, ModelStackWithThreeMainThings* modelStack,
 	                       bool allowCreation = true); // Check that autoParam isn't NULL, after calling this.
 
+	/// The param a gold knob controls, looked up only to read it: nothing is created (a patch cable, a MIDI CC
+	/// param). For the Knob Layer's polling, which must never change the song (fix #18, review 12.2).
+	/// Check that autoParam isn't NULL, after calling this.
+	virtual ModelStackWithAutoParam* getExistingParamFromModEncoder(int32_t whichModEncoder,
+	                                                                ModelStackWithThreeMainThings* modelStack) {
+		return getParamFromModEncoder(whichModEncoder, modelStack, false);
+	}
+
 	/// Check that autoParam isn't NULL, after calling this
 	virtual ModelStackWithAutoParam* getParamFromMIDIKnob(MIDIKnob& knob, ModelStackWithThreeMainThings* modelStack);
 

@@ -1274,7 +1274,10 @@ Error AudioClip::setOutput(ModelStackWithTimelineCounter* modelStack, Output* ne
 }
 
 RGB AudioClip::getColour() {
-	return RGB::fromHuePastel(colourOffset * -8 / 3);
+	// Rounded down (not toward zero) so each fine-hue click is exactly one step; see InstrumentClip::getMainColourFromY
+	int32_t thirds = colourOffset * -8;
+	int32_t hue = (thirds >= 0) ? thirds / 3 : -((-thirds + 2) / 3);
+	return RGB::fromHuePastel(hue + colourFine);
 }
 
 void AudioClip::quantizeLengthForArrangementRecording(ModelStackWithTimelineCounter* modelStack,

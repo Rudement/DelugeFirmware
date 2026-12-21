@@ -25,9 +25,11 @@ Setting::Setting(RuntimeFeatureSettingType ty) : currentSettingIndex(static_cast
 }
 
 void Setting::readCurrentValue() {
-	for (uint32_t idx = 0; idx < RUNTIME_FEATURE_SETTING_MAX_OPTIONS; ++idx) {
-		if (runtimeFeatureSettings.settings[currentSettingIndex].options[idx].value
-		    == runtimeFeatureSettings.settings[currentSettingIndex].value) {
+	// Every option the setting has, not RUNTIME_FEATURE_SETTING_MAX_OPTIONS: the Visualizer has 12, and
+	// stopping at 9 read Skyline, Pulse Grid and Piano Roll as OFF (and one turn then jumped to Waveform).
+	const auto& options = runtimeFeatureSettings.settings[currentSettingIndex].options;
+	for (uint32_t idx = 0; idx < options.size(); ++idx) {
+		if (options[idx].value == runtimeFeatureSettings.settings[currentSettingIndex].value) {
 			this->setValue(idx);
 			return;
 		}

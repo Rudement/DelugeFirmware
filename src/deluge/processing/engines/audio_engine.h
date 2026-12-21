@@ -166,6 +166,24 @@ void stopAnyPreviewing();
 
 void songSwapAboutToHappen();
 void killAllVoices(bool deletingSong = false);
+
+// Song change tails (Community Features > Rudement upgrades > Song change tails).
+// At a song change while playing, the old song can be kept alive for a few seconds so its releases and delays ring
+// out under the new song. It is mixed into the new song's buffer before the new song's master effects.
+/// Length of the tail in samples the setting asks for; 0 = Off (stock: cut at the change).
+uint32_t songTailLengthWanted();
+/// Instead of killAllVoices() at the swap: release the old song's notes and keep it rendering. Returns false (and
+/// does nothing) if a tail can't be started, so the caller falls back to stock.
+bool beginSongTail(Song* oldSong);
+/// Called where the old Song would be deleted. True if the tail now owns it (caller must NOT delete it).
+bool songTailTakesOwnership(Song* song);
+/// Mix the tail into the song's buffer. Called from Song::renderAudio after its own outputs.
+void mixSongTail(std::span<StereoSample> outputBuffer, int32_t* reverbBuffer);
+/// Delete the tail song if its time is up and it's been handed over. From a task, never from the audio routine.
+void songTailRoutine();
+/// Stop the tail now and delete it if it's been handed over (e.g. before loading a song while stopped).
+void endSongTailNow();
+bool isSongTailActive();
 void logAudioAction(char const* string, const char* file, int line);
 
 void getReverbParamsFromSong(Song* song);

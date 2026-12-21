@@ -32,6 +32,11 @@ public:
 	[[nodiscard]] std::string_view getTitle() const override { return FormattedTitle::title(); }
 
 	void renderMenuItems(std::span<MenuItem*> items, const MenuItem* currentItem) override {
+		// Rudement: page 2 (Shape, Repeat) is a normal horizontal page; the ADSR drawing is page 1 only
+		if (items.size() < 4 || items[0] != Submenu::items[0]) {
+			HorizontalMenu::renderMenuItems(items, currentItem);
+			return;
+		}
 		// Get the values in 0-50 range
 		const int32_t attack = static_cast<Segment*>(items[0])->getValue();
 		const int32_t decay = static_cast<Segment*>(items[1])->getValue();

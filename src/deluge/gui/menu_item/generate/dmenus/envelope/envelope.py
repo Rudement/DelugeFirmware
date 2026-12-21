@@ -36,4 +36,20 @@ for i in range(4):
             name="STRING_FOR_RELEASE",
             title="STRING_FOR_ENV_RELEASE_MENU_TITLE",
         ),
+        Menu(
+            "envelope::Shape",
+            f"env{i + 1}ShapeMenu",
+            ["{name}", "{title}", f"{i}"],
+            "envelope/shape.md",
+            name="STRING_FOR_ENV_SHAPE",
+            title="STRING_FOR_ENV_SHAPE_MENU_TITLE",
+        ),
+        Menu(
+            "envelope::Repeat",
+            f"env{i + 1}RepeatMenu",
+            ["{name}", "{title}", f"{i}"],
+            "envelope/repeat.md",
+            name="STRING_FOR_ENV_REPEAT",
+            title="STRING_FOR_ENV_REPEAT_MENU_TITLE",
+        ),
     ]

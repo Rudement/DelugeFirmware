@@ -116,17 +116,7 @@ void SoundInstrument::renderOutput(ModelStack* modelStack, std::span<StereoSampl
 
 		// No time to call the proper function and do error checking, sorry.
 		ParamCollectionSummary* patchedParamsSummary = &modelStackWithThreeMainThings->paramManager->summaries[1];
-		bool anyInterpolating = false;
-		if constexpr (params::kNumParams > 64) {
-			anyInterpolating = patchedParamsSummary->whichParamsAreInterpolating[0]
-			                   || patchedParamsSummary->whichParamsAreInterpolating[1]
-			                   || patchedParamsSummary->whichParamsAreInterpolating[2];
-		}
-		else {
-			anyInterpolating = patchedParamsSummary->whichParamsAreInterpolating[0]
-			                   || patchedParamsSummary->whichParamsAreInterpolating[1];
-		}
-		if (anyInterpolating) {
+		if (patchedParamsSummary->containsInterpolation()) {
 yesTickParamManagerForClip:
 			modelStackWithThreeMainThings->paramManager->toForTimeline()->tickSamples(output.size(),
 			                                                                          modelStackWithThreeMainThings);
@@ -137,45 +127,21 @@ yesTickParamManagerForClip:
 
 			// No time to call the proper function and do error checking, sorry.
 			ParamCollectionSummary* unpatchedParamsSummary = &modelStackWithThreeMainThings->paramManager->summaries[0];
-			if constexpr (params::UNPATCHED_SOUND_MAX_NUM > 32) {
-				if (unpatchedParamsSummary->whichParamsAreInterpolating[0]
-				    || unpatchedParamsSummary->whichParamsAreInterpolating[1]) {
-					goto yesTickParamManagerForClip;
-				}
-			}
-			else {
-				if (unpatchedParamsSummary->whichParamsAreInterpolating[0]) {
-					goto yesTickParamManagerForClip;
-				}
+			if (unpatchedParamsSummary->containsInterpolation()) {
+				goto yesTickParamManagerForClip;
 			}
 
 			// No time to call the proper function and do error checking, sorry.
 			ParamCollectionSummary* patchCablesSummary = &modelStackWithThreeMainThings->paramManager->summaries[2];
-			if constexpr (kMaxNumPatchCables > 32) {
-				if (patchCablesSummary->whichParamsAreInterpolating[0]
-				    || patchCablesSummary->whichParamsAreInterpolating[1]) {
-					goto yesTickParamManagerForClip;
-				}
-			}
-			else {
-				if (patchCablesSummary->whichParamsAreInterpolating[0]) {
-					goto yesTickParamManagerForClip;
-				}
+			if (patchCablesSummary->containsInterpolation()) {
+				goto yesTickParamManagerForClip;
 			}
 
 			// No time to call the proper function and do error checking, sorry.
 			ParamCollectionSummary* expressionParamsSummary =
 			    &modelStackWithThreeMainThings->paramManager->summaries[3];
-			if constexpr (kNumExpressionDimensions > 32) {
-				if (expressionParamsSummary->whichParamsAreInterpolating[0]
-				    || expressionParamsSummary->whichParamsAreInterpolating[1]) {
-					goto yesTickParamManagerForClip;
-				}
-			}
-			else {
-				if (expressionParamsSummary->whichParamsAreInterpolating[0]) {
-					goto yesTickParamManagerForClip;
-				}
+			if (expressionParamsSummary->containsInterpolation()) {
+				goto yesTickParamManagerForClip;
 			}
 		}
 
@@ -184,15 +150,7 @@ yesTickParamManagerForClip:
 			NoteRow* thisNoteRow = ((InstrumentClip*)activeClip)->noteRows.getElement(i);
 			// No time to call the proper function and do error checking, sorry.
 			ParamCollectionSummary* expressionParamsSummary = &thisNoteRow->paramManager.summaries[0];
-			bool result = false;
-			if constexpr (kNumExpressionDimensions > 32) {
-				result = expressionParamsSummary->whichParamsAreInterpolating[0]
-				         || expressionParamsSummary->whichParamsAreInterpolating[1];
-			}
-			else {
-				result = expressionParamsSummary->whichParamsAreInterpolating[0];
-			}
-			if (result) {
+			if (expressionParamsSummary->containsInterpolation()) {
 				modelStackWithThreeMainThings->setNoteRow(thisNoteRow, thisNoteRow->y);
 				modelStackWithThreeMainThings->paramManager = &thisNoteRow->paramManager;
 				thisNoteRow->paramManager.tickSamples(output.size(), modelStackWithThreeMainThings);
@@ -445,8 +403,13 @@ int32_t SoundInstrument::doTickForwardForArp(ModelStack* modelStack, int32_t cur
 	int32_t ticksTilNextArpEvent =
 	    arpeggiator.doTickForward(arpSettings, &instruction, currentPos, activeClip->currentlyPlayingReversed);
 
-	deluge::modulation::midi_fx::MidiFxContext midiFxContext{.settings = getMidiFxSettings(),
-	                                                         .arpIsOn = !ArpeggiatorBase::arpIsOff(arpSettings)};
+	// Review 2.3: Gate Time and Delay need to know the position counts down. Only while the clip plays:
+	// otherwise the session hands us the song position, which always counts up.
+	deluge::modulation::midi_fx::MidiFxContext midiFxContext{
+	    .settings = getMidiFxSettings(),
+	    .arpIsOn = !ArpeggiatorBase::arpIsOff(arpSettings),
+	    .reversed = activeClip->currentlyPlayingReversed && modelStack->song->isClipActive(activeClip),
+	    .songTick = playbackHandler.lastSwungTickActioned};
 	int32_t ticksTilNextFxEvent = midiFx.tick(midiFxContext, currentPos, instruction);
 	(void)midiFx.onNoteEvent(midiFxContext, instruction);
 
@@ -479,6 +442,22 @@ deluge::modulation::midi_fx::MidiFxChain* SoundInstrument::getMidiFx() {
 
 deluge::modulation::midi_fx::MidiFxSettings* SoundInstrument::getMidiFxSettings() {
 	return MelodicInstrument::getMidiFxSettings();
+}
+
+// Review 2.1: a MIDI FX flush (Stop, clip mute/stop, song change, instrument change) owes note-offs for
+// notes nothing else will release: Gate Time notes held past their written end, sounding Delay repeats
+// and Retrig hits. The stop path only releases rows still sequenced, so these used to keep ringing
+// (and their MIDI out, SOUND > MIDI > CHANNEL, stayed on). Release them like any arp note-off.
+void SoundInstrument::dispatchMidiFxFlushNoteOffs(ArpReturnInstruction& instruction) {
+	if (activeClip == nullptr || currentSong == nullptr || instruction.noteCodeOffPostArp[0] == ARP_NOTE_NONE) {
+		return;
+	}
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithSoundFlags* modelStack = setupModelStackWithSong(modelStackMemory, currentSong)
+	                                           ->addTimelineCounter(activeClip)
+	                                           ->addOtherTwoThingsButNoNoteRow(this, &activeClip->paramManager)
+	                                           ->addSoundFlags();
+	(void)dispatchArpNoteOffs(modelStack, instruction);
 }
 
 bool SoundInstrument::noteIsOn(int32_t noteCode, bool resetTimeEntered) {

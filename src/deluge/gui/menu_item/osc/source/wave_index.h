@@ -15,6 +15,7 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 #pragma once
+#include "gui/menu_item/elixir/elixir.h"
 #include "gui/menu_item/formatted_title.h"
 #include "gui/menu_item/source/patched_param.h"
 #include "gui/ui/sound_editor.h"
@@ -32,7 +33,16 @@ public:
 		       && soundEditor.currentSound->sources[soundEditor.currentSourceIndex].oscType == OscType::PLAITS;
 	}
 
+	/// Elixir borrows this param for Tone, whose name depends on the model.
+	[[nodiscard]] bool isElixirControl() const {
+		return soundEditor.currentSound != nullptr
+		       && soundEditor.currentSound->sources[soundEditor.currentSourceIndex].oscType == OscType::ELIXIR;
+	}
+
 	[[nodiscard]] std::string_view getName() const override {
+		if (isElixirControl()) {
+			return l10n::getView(elixir::toneNameForCurrentSound());
+		}
 		if (isPlaitsControl()) {
 			return l10n::getView(l10n::String::STRING_FOR_PLAITS_TIMBRE);
 		}
@@ -40,7 +50,7 @@ public:
 	}
 
 	[[nodiscard]] std::string_view getTitle() const override {
-		if (isPlaitsControl()) {
+		if (isPlaitsControl() || isElixirControl()) {
 			return getName();
 		}
 		return FormattedTitle::title();
@@ -56,7 +66,7 @@ public:
 		// with no wavetable loaded. (Pulse width's gate already lets any
 		// non-sample osc type through, so this is the only one that needed
 		// opening up.)
-		if (source.oscType == OscType::PLAITS) {
+		if (source.oscType == OscType::PLAITS || source.oscType == OscType::ELIXIR) {
 			return true;
 		}
 		return source.oscType == OscType::WAVETABLE && source.hasAtLeastOneAudioFileLoaded();

@@ -197,6 +197,47 @@ noParam:
 	return getParamToControlFromInputMIDIChannel(paramId, modelStack);
 }
 
+// getParamFromModEncoder() always creates the CC's param (so the knob indicators have something to show), whatever
+// allowCreation says. This one only looks (fix #18): the Knob Layer polls all sixteen knobs every 50 ms, and creating
+// a param for each changes the song (saved into it, and Morph counts params) just by opening the clip.
+ModelStackWithAutoParam* MIDIInstrument::getExistingParamFromModEncoder(int32_t whichModEncoder,
+                                                                        ModelStackWithThreeMainThings* modelStack) {
+	ParamManager* paramManager = modelStack->paramManager;
+	const int32_t cc = modKnobCCAssignments[modKnobMode * kNumPhysicalModKnobs + whichModEncoder];
+	if (paramManager == nullptr || !paramManager->containsAnyMainParamCollections() || cc < 0
+	    || cc >= kNumCCExpression) {
+noParam:
+		return modelStack->addParamCollectionAndId(nullptr, nullptr, 0)->addAutoParam(nullptr); // "No param"
+	}
+
+	ParamCollectionSummary* summary;
+	int32_t paramId = cc;
+	switch (cc) {
+	case CC_NUMBER_PITCH_BEND:
+		paramId = 0;
+		summary = paramManager->getExpressionParamSetSummary();
+		break;
+	case CC_NUMBER_Y_AXIS:
+		paramId = 1;
+		summary = paramManager->getExpressionParamSetSummary();
+		break;
+	case CC_NUMBER_AFTERTOUCH:
+		paramId = 2;
+		summary = paramManager->getExpressionParamSetSummary();
+		break;
+	default:
+		summary = &paramManager->summaries[0]; // the MIDI CC collection (getMIDIParamCollectionSummary, without E409)
+		break;
+	}
+	if (summary->paramCollection == nullptr) {
+		goto noParam;
+	}
+
+	ModelStackWithParamId* modelStackWithParamId =
+	    modelStack->addParamCollectionAndId(summary->paramCollection, summary, paramId);
+	return summary->paramCollection->getAutoParamFromId(modelStackWithParamId, false);
+}
+
 // modelStack->autoParam will be NULL in this rare case!!
 int32_t MIDIInstrument::getKnobPosForNonExistentParam(int32_t whichModEncoder, ModelStackWithAutoParam* modelStack) {
 	if (modelStack->autoParam
@@ -1001,16 +1042,35 @@ void MIDIInstrument::noteOnPostArp(int32_t noteCodePostArp, ArpNote* arpNote, in
 			                                                // container, so no overflowing
 			memset(mpeValuesSum, 0, sizeof(mpeValuesSum));
 
-			for (int32_t n = 0; n < arpeggiator.notes.getNumElements();
-			     n++) { // This traversal will include the original note, which will get counted up too
-				ArpNote* lookingAtArpNote = (ArpNote*)arpeggiator.notes.getElementAddress(n);
+			// Walk the same notes the survey above counted: the held/sequenced ones in arpeggiator.notes AND the
+			// ones MIDI FX generated (note pool). Counting the pool in the survey but not here let this block run
+			// with nothing found - a Delay echo sent onto a channel only other echoes were using, with no key or
+			// sequenced note held. numNotesFound was then 0, and with arpeggiator.notes empty the compiler
+			// turned the division below into a trap instruction: an "undefined instruction" crash.
+			// The note being sent is counted too. Upstream assumed it is always in arpeggiator.notes; a Delay echo
+			// is in the pool and a Retrig repeat is in neither, so add it here if neither walk met it.
+			bool countedThisNote = false;
+			auto addIfOnThisChannel = [&](const ArpNote& note) {
+				if (&note == arpNote) {
+					countedThisNote = true;
+				}
 				for (int32_t i = 0; i < ARP_MAX_INSTRUCTION_NOTES; i++) {
-					if (lookingAtArpNote->outputMemberChannel[i] == outputMemberChannel) {
+					if (note.outputMemberChannel[i] == outputMemberChannel) {
 						numNotesFound++;
 						for (int32_t m = 0; m < kNumExpressionDimensions; m++) {
-							mpeValuesSum[m] += lookingAtArpNote->mpeValues[m];
+							mpeValuesSum[m] += note.mpeValues[m];
 						}
 					}
+				}
+			};
+			for (int32_t n = 0; n < arpeggiator.notes.getNumElements(); n++) {
+				addIfOnThisChannel(*(ArpNote*)arpeggiator.notes.getElementAddress(n));
+			}
+			midiFx.notePool().forEachActive(addIfOnThisChannel);
+			if (!countedThisNote) {
+				numNotesFound++;
+				for (int32_t m = 0; m < kNumExpressionDimensions; m++) {
+					mpeValuesSum[m] += arpNote->mpeValues[m];
 				}
 			}
 
@@ -1037,6 +1097,15 @@ void MIDIInstrument::noteOnPostArp(int32_t noteCodePostArp, ArpNote* arpNote, in
 	}
 	else {
 		midiEngine.sendNote(this, true, noteCodePostArp, arpNote->velocity, outputMemberChannel, channel);
+		if (!sendsToMPE()) {
+			{
+				// Live notes (auditioning by their pre-arp note, as every arp note made from them is) are the
+				// player's to release; the ledger records only sequenced ones.
+				const int32_t preArp = arpNote->inputCharacteristics[util::to_underlying(MIDICharacteristic::NOTE)];
+				const bool live = activeClip == nullptr || isNoteAuditioning(preArp);
+				midiOutLedger_.noteOn(noteCodePostArp, channel, live ? nullptr : activeClip);
+			}
+		}
 	}
 }
 
@@ -1073,6 +1142,7 @@ void MIDIInstrument::noteOffPostArp(int32_t noteCodePostArp, int32_t oldOutputMe
 	// If no MPE, nice and simple
 	else if (!sendsToMPE()) {
 		midiEngine.sendNote(this, false, noteCodePostArp, velocity, channel, kMIDIOutputFilterNoMPE);
+		midiOutLedger_.noteOff(noteCodePostArp);
 
 		if (collapseAftertouch) {
 
@@ -1089,6 +1159,27 @@ void MIDIInstrument::noteOffPostArp(int32_t noteCodePostArp, int32_t oldOutputMe
 
 	// Or, MPE
 	else {
+
+		// mpeOutputMemberChannels has 16 entries. A note-off whose member channel was never
+		// recorded (MIDI_CHANNEL_NONE, 255) used to index it at [255] and write past the end of
+		// this MIDIInstrument. MIDI FX now pick the channel up after the note-on goes out
+		// (MidiFx::onNoteOnDispatched), so this should not happen; if it ever does, release the
+		// note on every member channel of the zone rather than corrupt memory or leave it hanging.
+		// A note-off for a note that isn't sounding on a channel does nothing.
+		if (oldOutputMemberChannel < 0 || oldOutputMemberChannel > 15) {
+			const int32_t lowestMemberChannel =
+			    (channel == MIDI_CHANNEL_MPE_LOWER_ZONE)
+			        ? 1
+			        : MIDIDeviceManager::highestLastMemberChannelOfUpperZoneOnConnectedOutput;
+			const int32_t highestMemberChannel =
+			    (channel == MIDI_CHANNEL_MPE_LOWER_ZONE)
+			        ? MIDIDeviceManager::lowestLastMemberChannelOfLowerZoneOnConnectedOutput
+			        : 14;
+			for (int32_t c = lowestMemberChannel; c <= highestMemberChannel; c++) {
+				midiEngine.sendNote(this, false, noteCodePostArp, velocity, c, channel);
+			}
+			return;
+		}
 
 		mpeOutputMemberChannels[oldOutputMemberChannel].lastNoteCode = noteCodePostArp;
 		mpeOutputMemberChannels[oldOutputMemberChannel].noteOffOrder = lastNoteOffOrder++;
@@ -1130,6 +1221,8 @@ void MIDIInstrument::allNotesOff() {
 	int32_t channel = getChannel();
 	arpeggiator.reset();
 	flushMidiFx();
+	// All-notes-off covers everything the stop sweep was holding.
+	midiOutLedger_.clear();
 
 	// If no MPE, nice and simple
 	if (!sendsToMPE()) {
@@ -1357,4 +1450,11 @@ void MIDIInstrument::setNameForCC(int32_t cc, std::string_view name) {
 	if (cc >= 0 && cc < kNumRealCCNumbers) {
 		labels[cc] = name;
 	}
+}
+
+// Rudement stop sweep. See io/midi/midi_out_ledger.h.
+void MIDIInstrument::releaseHangingNotes(Clip const* onlyClip) {
+	midiOutLedger_.release(onlyClip, [this](int32_t note, int32_t channel) {
+		midiEngine.sendNote(this, false, note, kDefaultNoteOffVelocity, channel, kMIDIOutputFilterNoMPE);
+	});
 }

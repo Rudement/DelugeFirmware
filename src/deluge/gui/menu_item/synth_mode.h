@@ -43,8 +43,8 @@ public:
 				if (thisDrum->type == DrumType::SOUND) {
 					auto* soundDrum = static_cast<SoundDrum*>(thisDrum);
 					// Note: we need to apply the same filtering as stated in the isRelevant() function
-					if (soundDrum->sources[0].oscType <= kLastRingmoddableOscType
-					    && soundDrum->sources[1].oscType <= kLastRingmoddableOscType) {
+					if (isRingModdableOscType(soundDrum->sources[0].oscType)
+					    && isRingModdableOscType(soundDrum->sources[1].oscType)) {
 						soundDrum->setSynthMode(current_value, currentSong);
 					}
 				}
@@ -68,8 +68,7 @@ public:
 
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		Sound* sound = static_cast<Sound*>(modControllable);
-		return (sound->sources[0].oscType <= kLastRingmoddableOscType
-		        && sound->sources[1].oscType <= kLastRingmoddableOscType);
+		return (isRingModdableOscType(sound->sources[0].oscType) && isRingModdableOscType(sound->sources[1].oscType));
 	}
 };
 } // namespace deluge::gui::menu_item

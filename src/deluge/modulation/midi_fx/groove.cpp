@@ -259,7 +259,8 @@ const Template* templateFor(uint8_t id) {
 	if (id <= kNumBuiltIn) {
 		return &kBuiltIn[id - 1];
 	}
-	if (id >= kUserBase && id - kUserBase < numUser) {
+	// A freed slot has length 0 (no real template does - internUser() refuses them).
+	if (id >= kUserBase && id - kUserBase < numUser && userLibrary[id - kUserBase].length != 0) {
 		return &userLibrary[id - kUserBase];
 	}
 	return nullptr;
@@ -285,10 +286,13 @@ uint8_t internUser(const Template& t) {
 			return static_cast<uint8_t>(kUserBase + i);
 		}
 	}
-	// Same name, different data: a file edited since it was first loaded. Replace in place, so the
-	// library does not fill up with old versions of one groove while someone tweaks it in Live.
+	// Same name, different data (a file edited in Live since it was first loaded, or a song that brought
+	// an older version of it) gets a slot of its own. It used to be rewritten in place, which silently
+	// changed the groove of every clip still using the old version - just scrolling past the file in the
+	// menu was enough. Old versions no longer fill the library: releaseUnusedUserTemplates() frees them
+	// once nothing uses them (fix #19, review 3.3).
 	for (int32_t i = 0; i < numUser; i++) {
-		if (strcmp(userLibrary[i].name, clean.name) == 0) {
+		if (userLibrary[i].length == 0) {
 			userLibrary[i] = clean;
 			return static_cast<uint8_t>(kUserBase + i);
 		}
@@ -298,6 +302,18 @@ uint8_t internUser(const Template& t) {
 	}
 	userLibrary[numUser] = clean;
 	return static_cast<uint8_t>(kUserBase + numUser++);
+}
+
+void releaseUserTemplates(const bool keep[kMaxUser]) {
+	for (int32_t i = 0; i < numUser; i++) {
+		if (!keep[i]) {
+			userLibrary[i] = Template{};
+		}
+	}
+	// Free slots at the top come off the count, so the menus have less to walk.
+	while (numUser > 0 && userLibrary[numUser - 1].length == 0) {
+		numUser--;
+	}
 }
 
 bool parseAgr(const char* data, size_t length, const char* name, Template& out) {

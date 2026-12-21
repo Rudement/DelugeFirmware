@@ -29,6 +29,7 @@
 class Song;
 
 class NoteRow;
+class MIDIDrum;
 class InstrumentClip;
 class Instrument;
 class ModControllable;
@@ -52,6 +53,12 @@ class InstrumentClip final : public Clip {
 public:
 	explicit InstrumentClip(Song* song = nullptr);
 	~InstrumentClip() override;
+
+	/// Strum: forgets anything still queued for this row of this clip. Returns true if a note was
+	/// waiting - its note-on never went out, so there is nothing to turn off. Called from
+	/// NoteRow::stopCurrentlyPlayingNote, which is the one place every stop path (Stop, mute, solo,
+	/// Loop Remix cut, clearing the row, the row's own note end) goes through.
+	bool strumDropRow(NoteRow* row);
 	void increaseLengthWithRepeats(ModelStackWithTimelineCounter* modelStack, int32_t newLength,
 	                               IndependentNoteRowLengthIncrease independentNoteRowInstruction,
 	                               bool completelyRenderOutIterationDependence = false,
@@ -68,7 +75,8 @@ public:
 	void toggleNoteRowSolo(ModelStackWithNoteRow* modelStack);
 	void refreshNoteRowSolo(ModelStackWithTimelineCounter* modelStack, NoteRow* changedRow = nullptr,
 	                        bool changedRowWasSilent = false);
-	RGB getMainColourFromY(int32_t yNote, int8_t);
+	/// rowColour is NoteRow::getColourPacked() (0 for non-kit rows)
+	RGB getMainColourFromY(int32_t yNote, int32_t rowColour);
 	void stopAllNotesPlaying(ModelStackWithTimelineCounter* modelStack, bool actuallySoundChange = true);
 	void resumePlayback(ModelStackWithTimelineCounter* modelStack, bool mayMakeSound = true) override;
 	void setPos(ModelStackWithTimelineCounter* modelStack, int32_t newPos,
@@ -397,6 +405,8 @@ public:
 
 	// ----- TimelineCounter implementation -------
 	void getActiveModControllable(ModelStackWithTimelineCounter* modelStack) override;
+	/// MIDI Row Knobs: the MIDI row whose knobs AFFECT ENTIRE turns on a MIDI-only kit, else nullptr.
+	MIDIDrum* midiRowKnobsAffectEntireRow(bool useDrumRow);
 
 	bool renderSidebar(uint32_t whichRows = 0, RGB image[][kDisplayWidth + kSideBarWidth] = nullptr,
 	                   uint8_t occupancyMask[][kDisplayWidth + kSideBarWidth] = nullptr) override {
@@ -432,7 +442,15 @@ private:
 	bool strumQueueNote(int32_t noteRowId, PendingNoteOn const* source, int32_t ticksTilDue, uint8_t velocity);
 
 	/// Finds a queued note's row again, or returns null if it is no longer the row that was queued.
-	NoteRow* strumResolveRow(int32_t noteRowId, NoteRow* expected);
+	/// On a Kit the row is found by its Drum, since kit rows sit inline in the row array and an index
+	/// or an address can name a different drum after a row is added or deleted; *getId is then set to
+	/// the row's current index. On a melodic clip the row is found by its pitch (the id) and must
+	/// still be at the address it was queued from.
+	NoteRow* strumResolveRow(int32_t noteRowId, NoteRow* expected, Drum* drum, int32_t* getId);
+
+	/// Converts a strum offset from the row's phrase ticks to real ticks (Play FX Beat Stretch /
+	/// Division). See the definition.
+	[[nodiscard]] int32_t strumRealTicks(NoteRow const* row, int32_t phraseTicks) const;
 
 	/// Forgets anything still queued for one note row. Used when that row is re-triggered, so a
 	/// chord arriving on top of the tail of the last one cannot double it.

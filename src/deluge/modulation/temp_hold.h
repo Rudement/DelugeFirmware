@@ -18,15 +18,22 @@
 #pragma once
 
 #include "model/model_stack.h"
+#include "modulation/params/param.h"
 #include "modulation/midi_fx/groove.h"
 #include "modulation/midi_fx/loop_remix.h"
 #include "modulation/midi_fx/midi_fx_settings.h"
 #include <cstdint>
 
 class AutoParam;
+class Clip;
+class Drum;
 class InstrumentClip;
+class ModControllable;
 class NoteRow;
+class Output;
+class ParamManager;
 class Song;
+class TimelineCounter;
 
 /// Temp Hold - the Torso T-1's "Temp" button.
 ///
@@ -53,7 +60,7 @@ class Song;
 /// hold the user can select another clip, toggle AFFECT ENTIRE, or page the gold knobs -
 /// `setActiveModControllableTimelineCounter` even calls `pretendModKnobsUntouchedForAWhile()` when
 /// that happens. A table keyed on knob number would then restore the wrong clip's param. Keyed on
-/// the `AutoParam*` itself, a hold that spans a clip change still puts back exactly what it took.
+/// the param's owner and id, a hold that spans a clip change still puts back exactly what it took.
 namespace deluge::modulation::temp_hold {
 
 /// Distinct params one hold can cover. Sixteen is two full pages of gold knobs; nobody is turning
@@ -84,6 +91,9 @@ public:
 	TempHold() = default;
 
 	[[nodiscard]] bool isActive() const { return active_; }
+	/// True if an open hold will put this groove template id back when it ends (fix #19: the groove
+	/// library must not free it meanwhile).
+	[[nodiscard]] bool holdsGroove(uint8_t templateId) const;
 
 	/// True when Temp Hold is switched on in Community Features *and* SHIFT is down. Everything
 	/// else in this class is only reached through this, so a build with the toggle off behaves
@@ -113,10 +123,17 @@ public:
 	/// one way this feature can crash, and this is the function that stops it.
 	void abandon();
 
-	/// Records a param's value before it changes. `modelStackWithParam` must already have had its
-	/// timeline counter nulled, so that the restore writes by the same non-automated route the
-	/// change did.
-	void noteParam(ModelStackWithAutoParam* modelStackWithParam, int32_t currentValue);
+	/// Records a param's value before it changes. `ownerTimelineCounter` is the clip (or song) the
+	/// change belongs to, taken *before* the caller nulled the stack's own copy of it for the
+	/// non-automated write - it is how the restore finds the param again.
+	///
+	/// Fix #5 (Dec 2026, review 4.1 / 12.5): nothing from the stack is kept as a pointer to write
+	/// through later. What is kept is *which* thing changed - clip, kit drum, param kind and id - and
+	/// the restore looks each one up again in the song as it is at release. A clip deleted or swapped
+	/// out, a preset change, a kit row added or deleted, a MIDI CC param list that shifted: each of
+	/// those either finds the same param at its new address or finds nothing and is skipped.
+	void noteParam(ModelStackWithAutoParam* modelStackWithParam, int32_t currentValue,
+	               TimelineCounter* ownerTimelineCounter);
 
 	/// Temp Hold tails for mod FX (2026-10-06). Steps any mod FX params that a released hold is gliding
 	/// back, rather than having snapped. Called ~50 times a second from its own scheduler task. Cheap
@@ -124,25 +141,49 @@ public:
 	void tickGlides();
 
 	/// A knob turned outside a hold takes the param over: whatever glide it was in stops where it is.
-	void dropGlide(AutoParam* autoParam);
+	void dropGlide(ModelStackWithAutoParam* modelStackWithParam, TimelineCounter* ownerTimelineCounter);
 
 	void noteMidiFx(deluge::modulation::midi_fx::MidiFxSettings* settings);
-	void notePlayFxRow(NoteRow* row);
+	void notePlayFxRow(InstrumentClip* clip, NoteRow* row);
 	void notePlayFxClip(InstrumentClip* clip);
 
 private:
+	/// Which param a change was made to, by identity rather than by address. Pointers in here are
+	/// only ever *compared* against objects found live in the current song - never followed until
+	/// that search has found them.
+	struct ParamTarget {
+		/// The clip, the song (song-level FX), or null (an arranger row with no clip).
+		TimelineCounter* timelineCounter;
+		/// The clip's output when the change was made (or the clipless arranger row's output). A
+		/// preset change gives the clip a new one, and the old Sound's params are not restored.
+		Output* output;
+		/// The kit drum whose row was changed, or null for clip-, song- and output-level params.
+		Drum* drum;
+		/// A melodic clip's note row (its MPE expression lanes, from automation view), found again
+		/// by pitch.
+		bool melodicRow;
+		int32_t rowY;
+		ModControllable* modControllable;
+		ParamManager* paramManager;
+		/// A MIDI row's knob automation (MIDI Row Knobs), which lives in the row's own separate
+		/// knob ParamManager rather than the row's main one.
+		bool rowKnobParams;
+		deluge::modulation::params::Kind kind;
+		int32_t paramId;
+	};
+
 	struct ParamEntry {
-		AutoParam* autoParam;
+		ParamTarget target;
 		int32_t originalValue;
-		/// A full copy of the model stack the change was made through, which is what the restore
-		/// needs to write back. `MODEL_STACK_MAX_SIZE` is `sizeof(ModelStackWithAutoParam)`, so
-		/// this is the same buffer shape the rest of the codebase passes around.
-		alignas(ModelStackWithAutoParam) char stackMemory[MODEL_STACK_MAX_SIZE];
 	};
 
 	struct SettingsEntry {
 		SettingsKind kind;
-		void* object;
+		/// Owner, by identity like ParamTarget: the clip (clip-wide FX, a melodic clip's MIDI FX, or
+		/// the clip a Play FX row is in) and/or the drum (a kit drum's MIDI FX or its Play FX row).
+		Clip* clip;
+		Drum* drum;
+		Output* output;
 		deluge::modulation::midi_fx::MidiFxSettings midiFx;
 		int32_t clockShift;
 		int32_t beatStretch;
@@ -161,17 +202,25 @@ private:
 	/// A mod FX param on its way back after a hold, with Tails on. Same stored-stack idea as ParamEntry:
 	/// the glide writes through the very route the change was made by, timeline counter nulled.
 	struct GlideEntry {
-		AutoParam* autoParam;
+		ParamTarget target;
 		int32_t fromValue;
 		int32_t toValue;
 		uint32_t startTime; ///< AudioEngine::audioSampleTimer when the hold ended
-		alignas(ModelStackWithAutoParam) char stackMemory[MODEL_STACK_MAX_SIZE];
 	};
 
 	/// ~1.5 s, matching the delay's tail glide. In samples.
 	static constexpr uint32_t kGlideSamples = 65536;
 
-	[[nodiscard]] bool noteObject(SettingsKind kind, void* object, SettingsEntry** entryOut);
+	[[nodiscard]] bool noteObject(SettingsKind kind, Clip* clip, Drum* drum, Output* output,
+	                              SettingsEntry** entryOut);
+	[[nodiscard]] static bool captureTarget(ModelStackWithAutoParam* stack, TimelineCounter* owner,
+	                                        ParamTarget& out);
+	[[nodiscard]] static bool sameTarget(const ParamTarget& a, const ParamTarget& b);
+	/// Finds the target in the current song and builds a stack to write it through (timeline counter
+	/// nulled). Null when what it named is gone.
+	[[nodiscard]] static ModelStackWithAutoParam* resolveTarget(const ParamTarget& target, void* memory);
+	/// True when there is no song, or a song load has already started taking the old song apart.
+	[[nodiscard]] static bool songMayBeMidChange();
 	void clearHold();
 	void restoreParams();
 	void restoreSettings();

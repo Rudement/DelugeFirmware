@@ -16,6 +16,7 @@
  */
 
 #include "modulation/midi_fx/midi_fx_settings.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "modulation/midi_fx/spice.h"
 #include "storage/storage_manager.h"
 #include "util/misc.h"
@@ -23,6 +24,10 @@
 #include <cstring>
 
 namespace deluge::modulation::midi_fx {
+
+bool masterSwitchOn() {
+	return runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::MidiFx);
+}
 
 void MidiFxSettings::cloneFrom(MidiFxSettings const* other) {
 	enabled = other->enabled;

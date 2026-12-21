@@ -193,6 +193,20 @@ public:
 	bool hasIndependentPlayPos();
 
 	ParamManagerForTimeline paramManager;
+
+	// MIDI Row Knobs (Rudement): a MIDI row's gold-knob automation, kept out of paramManager on purpose - the
+	// codebase reads "kit row with main param collections" as "a SoundDrum", and this row is not one. Its one
+	// MIDIParamCollection is keyed by knob index (0-15). Created on first use, freed by ~NoteRow, deep-copied by
+	// beenCloned(). Only acted on while the row's drum is a MIDIDrum.
+	ParamManagerForTimeline* knobParams = nullptr;
+	ParamManagerForTimeline* getOrCreateKnobParams();
+	bool knobParamsInUse() const;
+	bool hasKnobAutomation() const;
+	ModelStackWithThreeMainThings* addKnobParams(ModelStackWithNoteRow const* modelStack);
+	void knobParamsSetPlayPos(ModelStackWithNoteRow* modelStack, uint32_t pos);
+	void knobParamsNotifyPingpong(ModelStackWithNoteRow* modelStack);
+	void knobParamsExpectNoFurtherTicks(ModelStackWithNoteRow* modelStack);
+
 	Drum* drum;
 	DrumName* firstOldDrumName;
 	NoteVector notes;
@@ -205,6 +219,7 @@ public:
 	LearnedMIDI midiInput;
 
 	int8_t colourOffset;
+	int8_t colourFine{0}; ///< kit rows: 0-7 extra hue steps (see gui/colour/hue_step.h)
 
 	// External classes aren't really supposed to set this to OFF. Call something like cancelAutitioning() instead -
 	// which calls Clip::expectEvent(), which is needed
@@ -276,6 +291,8 @@ public:
 	void trimNoteDataToNewClipLength(uint32_t newLength, InstrumentClip* clip, Action* action, int32_t noteRowId);
 	void recordNoteOff(uint32_t pos, ModelStackWithNoteRow* modelStack, Action* action, int32_t velocity);
 	int8_t getColourOffset(InstrumentClip* clip);
+	/// Row colour for InstrumentClip::getMainColourFromY: colourOffset and colourFine together, in thirds of a hue step
+	int32_t getColourPacked(InstrumentClip* clip);
 	void rememberDrumName();
 	void shiftHorizontally(int32_t amount, ModelStackWithNoteRow* modelStack, bool shiftAutomation,
 	                       bool shiftSequenceAndMPE);

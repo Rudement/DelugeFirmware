@@ -25,6 +25,10 @@ class Integer : public Number {
 public:
 	using Number::Number;
 	void selectEncoderAction(int32_t offset) override;
+	int32_t knobLayerSteps() override {
+		const int32_t range = getMaxValue() - getMinValue();
+		return (range > 0 && range <= 127) ? range : 0;
+	}
 
 protected:
 	virtual int32_t getDisplayValue() { return this->getValue(); }

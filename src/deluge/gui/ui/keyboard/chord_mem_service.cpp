@@ -21,6 +21,7 @@
 #include "gui/ui/keyboard/layout.h"
 #include "gui/ui/keyboard/notes_state.h"
 #include "hid/display/display.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
 
 namespace deluge::gui::ui::keyboard::ChordMemService {
@@ -81,6 +82,15 @@ void setHighlight(int32_t slot) {
 bool recall(int32_t slot, KeyboardLayout* layout) {
 	NotesState& notesState = layout->getNotesState();
 	auto count = currentSong->chordMemNoteCount[slot];
+	// Chord names Off (fix #25): stock recall - sound the notes, each shown by its own note name, no lit
+	// shape and no chord name.
+	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ChordNames)) {
+		clearHighlight();
+		for (int i = 0; i < count && i < MAX_NOTES_CHORD_MEM; i++) {
+			notesState.enableNote(currentSong->chordMem[slot][i], layout->velocity);
+		}
+		return count > 0;
+	}
 	for (int i = 0; i < count && i < MAX_NOTES_CHORD_MEM; i++) {
 		// generatedNote=true suppresses the per-note name display so the chord NAME (shown below) wins
 		// on the iso/in-key grids, matching how the chord library shows chord names.

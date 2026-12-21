@@ -160,11 +160,7 @@ GlobalEffectableForClip::GlobalEffectableForClip() {
 	postReverbVolumeLastTime = postReverbVolume;
 
 	if (playbackHandler.isEitherClockActive() && (playbackHandler.ticksLeftInCountIn == 0) && isClipActive) {
-		auto& interpolating_params = paramManagerForClip->getUnpatchedParamSetSummary()->whichParamsAreInterpolating;
-		const bool result = (params::kMaxNumUnpatchedParams > 32)
-		                        ? (interpolating_params[0] != 0u || interpolating_params[1] != 0u)
-		                        : (interpolating_params[0] != 0u);
-		if (result) {
+		if (paramManagerForClip->getUnpatchedParamSetSummary()->containsInterpolation()) {
 			ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
 			    modelStack->addOtherTwoThingsButNoNoteRow(this, paramManagerForClip);
 			paramManagerForClip->toForTimeline()->tickSamples(output.size(), modelStackWithThreeMainThings);

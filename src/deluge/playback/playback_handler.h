@@ -99,6 +99,12 @@ public:
 	// audioSampleTimer when we last actually sent a MIDI clock out tick. Used to rate-limit emission under external
 	// clock so a backlog of buffered input clocks (e.g. drained after a blocking song load/save) can't burst out.
 	uint32_t timeLastMIDIClockOutTickSent;
+	// Rudement Clock Out Offset (fix #20). midiClockOutStarted: a clock has gone out since Play (the counter itself
+	// can be below 0 after a song change carries a lag over). midiClockOutRealign: the offset just went to 0 while
+	// clocks were owed or early, so keep the offset timing (at 0 ms) until they line up again.
+	bool midiClockOutStarted = false;
+	bool midiClockOutRealign = false;
+	int64_t getMIDIClockOutTicksAtReference();
 
 	// Playback
 	uint8_t playbackState;
@@ -163,6 +169,12 @@ public:
 	bool midiOutClockEnabled;
 	bool midiInClockEnabled;
 	bool tempoMagnitudeMatchingEnabled;
+	// Rudement: keep sending MIDI clock out while following an external clock. Off (default) = the Deluge goes quiet
+	// on clock out while synced, so a clock coming in never gets sent back out alongside the real one.
+	bool midiOutClockWhenSynced;
+	// Rudement: the current song's Clock Out Offset, in samples (negative = earlier). 0 = stock.
+	int32_t getMIDIClockOutOffsetSamples();
+	void scheduleMIDIClockOutTickInternalOffset(int32_t offsetSamples);
 	uint8_t countInBars;
 
 	int32_t swungTicksTilNextEvent;
@@ -193,6 +205,11 @@ public:
 	void setMidiOutClockMode(bool newValue);
 	void pitchBendReceived(MIDICable& cable, uint8_t channel, uint8_t data1, uint8_t data2, bool* doingMidiThru);
 	void midiCCReceived(MIDICable& cable, uint8_t channel, uint8_t ccNumber, uint8_t value, bool* doingMidiThru);
+	/// Knob Layer: sends the sixteen knobs' current values back to the controller (CC 1-16, channel 16) when
+	/// they change, so its LED rings show the Deluge. Called every ~50 ms.
+	void knobLayerFeedbackRoutine();
+	/// Knob Layer names: the controller asked for them (it just opened its knob page). Sends them to that cable.
+	void knobLayerNamesRequested(MIDICable& cable);
 	void programChangeReceived(MIDICable& cable, int32_t channel, int32_t program);
 	void aftertouchReceived(MIDICable& cable, int32_t channel, int32_t value, int32_t noteCode,
 	                        bool* doingMidiThru); // noteCode -1 means channel-wide

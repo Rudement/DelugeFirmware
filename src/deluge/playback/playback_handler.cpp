@@ -17,9 +17,13 @@
 
 #include "playback/playback_handler.h"
 #include "definitions_cxx.hpp"
+#include "dsp/elixir/elixir_voice.h"
+#include "extern.h"
 #include "gui/l10n/l10n.h"
+#include "gui/menu_item/elixir/elixir.h"
 #include "gui/menu_item/sync_level.h"
 #include "gui/ui/audio_recorder.h"
+#include "gui/ui/knob_layer_label.h"
 #include "gui/ui/load/load_song_ui.h"
 #include "gui/ui/sound_editor.h"
 #include "gui/ui/ui.h"
@@ -53,13 +57,18 @@
 #include "model/consequence/consequence.h"
 #include "model/consequence/consequence_begin_playback.h"
 #include "model/consequence/consequence_tempo_change.h"
+#include "model/drum/midi_drum.h"
+#include "model/instrument/elixir_roll.h"
 #include "model/instrument/kit.h"
+#include "model/instrument/midi_instrument.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/model_stack.h"
 #include "model/sample/sample_holder.h"
 #include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
+#include "model/song/track_link.h"
 #include "model/sync.h"
+#include "model/voice/voice.h"
 #include "modulation/morph.h"
 #include "modulation/temp_hold.h"
 #include "playback/clock_output_scheduler.h"
@@ -78,8 +87,12 @@
 #include "timers_interrupts/timers_interrupts.h"
 #include "util/cfunctions.h"
 #include "util/functions.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <math.h>
 #include <new>
+#include <string_view>
 
 extern "C" {
 #include "RZA1/gpio/gpio.h"
@@ -111,6 +124,7 @@ PlaybackHandler::PlaybackHandler() {
 	midiOutClockEnabled = true;
 	midiInClockEnabled = true;
 	tempoMagnitudeMatchingEnabled = false;
+	midiOutClockWhenSynced = true; // stock relays clock while following (fix #25)
 	posToNextContinuePlaybackFrom = 0;
 	stopOutputRecordingAtLoopEnd = false;
 	recording = RecordingMode::OFF;
@@ -159,6 +173,9 @@ void PlaybackHandler::routine() {
 	    && (int32_t)(AudioEngine::audioSampleTimer - timeLastAnalogClockInputRisingEdge) > (kSampleRate >> 1)) {
 		endPlayback();
 	}
+
+	// Elixir Drums' roll strikes its drum from here, alongside the sequencer.
+	deluge::elixir_roll::routine();
 }
 
 void PlaybackHandler::slowRoutine() {
@@ -465,6 +482,11 @@ void PlaybackHandler::setupPlaybackUsingInternalClock(int32_t buttonPressLatency
 }
 
 bool PlaybackHandler::currentlySendingMIDIOutputClocks() {
+	// Rudement: while following an external clock, clock out stays quiet unless "Out When Synced" is on.
+	// Start/stop/continue are only ever sent as master (internal clock), so they need nothing here.
+	if (isExternalClockActive() && !midiOutClockWhenSynced) {
+		return false;
+	}
 	return midiOutClockEnabled;
 }
 
@@ -527,6 +549,8 @@ void PlaybackHandler::setupPlayback(int32_t newPlaybackState, int32_t playFromPo
 	lastTriggerClockOutTickDone = -1;
 	lastMIDIClockOutTickDone = -1;
 	timeLastMIDIClockOutTickSent = 0;
+	midiClockOutStarted = false;
+	midiClockOutRealign = false;
 	timeLastTriggerClockOutTickSent = 0;
 
 	swungTickScheduled = false;
@@ -585,6 +609,47 @@ void PlaybackHandler::setupPlayback(int32_t newPlaybackState, int32_t playFromPo
 	view.sendMidiFollowFeedback();
 }
 
+namespace {
+/// Fix #14: Stop fades the endless Elixir voices (Attack or Decay 127) - see Sound::fadeOutEndlessElixirVoices().
+void fadeOutEndlessElixirVoices(Output* output) {
+	if (output->type == OutputType::SYNTH) {
+		static_cast<Sound*>(static_cast<SoundInstrument*>(output))->fadeOutEndlessElixirVoices();
+	}
+	else if (output->type == OutputType::KIT) {
+		for (Drum* drum = static_cast<Kit*>(output)->firstDrum; drum != nullptr; drum = drum->next) {
+			if (drum->type == DrumType::SOUND) {
+				static_cast<Sound*>(static_cast<SoundDrum*>(drum))->fadeOutEndlessElixirVoices();
+			}
+		}
+	}
+}
+
+/// Rudement stop sweep: release every sequenced note a MIDI-out source of this song still has on at its output (MIDI
+/// tracks, synths and kit rows with SOUND > MIDI > CHANNEL, kit MIDI rows). Live notes are left alone. Used by Stop,
+/// and by a song change while playing (fix #39), where the old song's notes would otherwise stay on in the hardware.
+void releaseHangingMidiOut(Song* song) {
+	for (Output* thisOutput = song->firstOutput; thisOutput != nullptr; thisOutput = thisOutput->next) {
+		if (thisOutput->type == OutputType::MIDI_OUT) {
+			static_cast<MIDIInstrument*>(thisOutput)->releaseHangingNotes();
+		}
+		else if (thisOutput->type == OutputType::SYNTH) {
+			static_cast<SoundInstrument*>(thisOutput)->releaseHangingMidiOut();
+		}
+		else if (thisOutput->type == OutputType::KIT) {
+			for (Drum* thisDrum = static_cast<Kit*>(thisOutput)->firstDrum; thisDrum != nullptr;
+			     thisDrum = thisDrum->next) {
+				if (thisDrum->type == DrumType::SOUND) {
+					static_cast<SoundDrum*>(thisDrum)->releaseHangingMidiOut();
+				}
+				else if (thisDrum->type == DrumType::MIDI) {
+					static_cast<MIDIDrum*>(thisDrum)->releaseHangingNotes();
+				}
+			}
+		}
+	}
+}
+} // namespace
+
 void PlaybackHandler::endPlayback() {
 	if (isInternalClockActive() && currentlySendingMIDIOutputClocks()) {
 		midiEngine.sendStop(this);
@@ -601,6 +666,25 @@ void PlaybackHandler::endPlayback() {
 	// remember why I wrote that, and now it needs to happen before so that
 	// Clip::beingRecordedFrom is still set when playback ends, so notes stop)
 	bool shouldDoInstantSongSwap = currentPlaybackMode->endPlayback();
+
+	// Rudement stop sweep: the clips above have sent their note-offs. Any sequenced note a MIDI track still has
+	// on at its output now is one whose note-off went astray (the arp, MIDI FX, Stochastic), and the hardware
+	// would hold it - an external arp keeps running on it until Panic. Release exactly those notes. Notes
+	// being played live are left alone.
+	if (currentSong != nullptr) {
+		releaseHangingMidiOut(currentSong);
+	}
+
+	// Fix #14: Elixir voices stuck at Attack/Decay 127 would otherwise sound (or sit silent, using CPU) forever.
+	if (currentSong != nullptr) {
+		for (Output* thisOutput = currentSong->firstOutput; thisOutput != nullptr; thisOutput = thisOutput->next) {
+			fadeOutEndlessElixirVoices(thisOutput);
+		}
+		for (Output* thisOutput = currentSong->firstHibernatingInstrument; thisOutput != nullptr;
+		     thisOutput = thisOutput->next) {
+			fadeOutEndlessElixirVoices(thisOutput);
+		}
+	}
 
 	// Do this after calling currentPlaybackMode->endPlayback(), cos for arrangement that has to get the current
 	// tick, which needs to refer to which clock is active, which is stored in playbackState.
@@ -767,7 +851,12 @@ void PlaybackHandler::actionTimerTickPart2() {
 		}
 
 		// MIDI clock output ticks
-		if (currentlySendingMIDIOutputClocks()) {
+		int32_t midiClockOutOffsetSamples = getMIDIClockOutOffsetSamples();
+		if (midiClockOutOffsetSamples != 0 && currentlySendingMIDIOutputClocks()) {
+			// Rudement Clock Out Offset: clocks timed from the timer, moved by the song's offset
+			scheduleMIDIClockOutTickInternalOffset(midiClockOutOffsetSamples);
+		}
+		else if (currentlySendingMIDIOutputClocks()) {
 			// Do any MIDI clock output ticks up to and including now
 			uint32_t internalTicksPer;
 			uint32_t midiClockOutTicksPer;
@@ -885,6 +974,11 @@ void PlaybackHandler::scheduleMIDIClockOutTick() {
 		return;
 	}
 
+	if (int32_t offsetSamples = getMIDIClockOutOffsetSamples()) {
+		scheduleMIDIClockOutTickInternalOffset(offsetSamples);
+		return;
+	}
+
 	uint32_t internalTicksPer;
 	uint32_t midiClockOutTicksPer;
 	getMIDIClockOutTicksToInternalTicksRatio(&internalTicksPer, &midiClockOutTicksPer);
@@ -906,6 +1000,106 @@ void PlaybackHandler::scheduleMIDIClockOutTickParamsKnown(uint32_t midiClockOutT
 	}
 }
 
+int32_t PlaybackHandler::getMIDIClockOutOffsetSamples() {
+	if (currentSong == nullptr) {
+		return 0;
+	}
+	if (currentSong->midiClockOutOffsetMs == 0) {
+		// Fix #20: just gone to 0 with clocks owed or early. 1 sample keeps the offset timing, so owed clocks go out
+		// as a quick run (never dropped, never a burst) and early ones wait; then back to the stock path.
+		return midiClockOutRealign ? 1 : 0;
+	}
+	return (int32_t)currentSong->midiClockOutOffsetMs * (int32_t)kSampleRate / 1000;
+}
+
+// Fix #20: the MIDI clock out count the clock is at right now with no offset - the reference the offset timing is
+// measured from (the last timer tick, or the last input tick while following).
+int64_t PlaybackHandler::getMIDIClockOutTicksAtReference() {
+	uint32_t internalTicksPer;
+	uint32_t midiClockOutTicksPer;
+	getMIDIClockOutTicksToInternalTicksRatio(&internalTicksPer, &midiClockOutTicksPer);
+	int64_t internalTick = lastTimerTickActioned;
+	if (isExternalClockActive()) {
+		uint32_t inputTicksPer;
+		uint32_t internalTicksPerInput;
+		getInternalTicksToInputTicksRatio(&inputTicksPer, &internalTicksPerInput);
+		internalTick = lastInputTickReceived * (int64_t)internalTicksPerInput / inputTicksPer;
+	}
+	return internalTick * midiClockOutTicksPer / internalTicksPer;
+}
+
+// Rudement Clock Out Offset while the Deluge is the master. The timer's tick times are known ahead, so each MIDI clock
+// is sent at the time its tick falls plus the offset - before the Deluge's own tick when the offset is negative.
+void PlaybackHandler::scheduleMIDIClockOutTickInternalOffset(int32_t offsetSamples) {
+	if (nextTimerTickScheduled == 0) {
+		return; // First timer tick not done yet; it will call back here.
+	}
+	uint32_t internalTicksPer;
+	uint32_t midiClockOutTicksPer;
+	getMIDIClockOutTicksToInternalTicksRatio(&internalTicksPer, &midiClockOutTicksPer);
+	if (midiClockOutTicksPer == 0) {
+		return;
+	}
+
+	const uint64_t perTickBig = currentSong->timePerTimerTickBig;
+	int64_t timePerOut = (int64_t)((perTickBig * internalTicksPer / midiClockOutTicksPer) >> 32);
+	if (timePerOut < 2) {
+		timePerOut = 2;
+	}
+	const uint32_t now = AudioEngine::audioSampleTimer;
+	const uint32_t nextTimerTickTime = (uint32_t)(timeNextTimerTickBig >> 32);
+
+	// When the next MIDI clock falls, on the timer's clock, plus the offset.
+	auto dueTime = [&]() -> uint32_t {
+		int64_t nextOut = lastMIDIClockOutTickDone + 1;
+		int64_t deltaFraction =
+		    nextOut * (int64_t)internalTicksPer - lastTimerTickActioned * (int64_t)midiClockOutTicksPer;
+		int64_t relBig = deltaFraction * (int64_t)perTickBig / (int64_t)midiClockOutTicksPer;
+		uint32_t nominal = (uint32_t)((timeLastTimerTickBig + (uint64_t)relBig) >> 32);
+		return nominal + (uint32_t)offsetSamples;
+	};
+
+	uint32_t due = dueTime();
+	int32_t rel = (int32_t)(due - now);
+
+	// Fix #20: far behind (a stall) is NOT skipped any more - skipping lost clocks for good and the follower fell
+	// behind. Owed clocks go out below as a quick run, half a tick apart, like stock never dropping them.
+
+	const uint32_t halfTick = (uint32_t)(timePerOut >> 1);
+	if (rel <= 0) {
+		// Due now (or catching up after a start with an earlier offset). Never closer than half a tick to the last.
+		if (!midiClockOutStarted || (uint32_t)(now - timeLastMIDIClockOutTickSent) >= halfTick) {
+			doMIDIClockOutTick();
+			due = dueTime();
+			rel = (int32_t)(due - now);
+		}
+	}
+
+	if (rel > 0) {
+		midiClockOutRealign = false; // nothing owed: lined up again
+	}
+
+	// Schedule the next one, keeping catch-up clocks at least half a tick apart.
+	if (midiClockOutStarted) {
+		uint32_t earliest = timeLastMIDIClockOutTickSent + halfTick;
+		if ((int32_t)(due - earliest) < 0) {
+			due = earliest;
+		}
+	}
+	if ((int32_t)(due - now) < 0) {
+		due = now; // never hand the audio engine a time already gone
+	}
+	// Only as far as the next timer tick, which schedules again (the tempo may change there). Until then the audio
+	// engine asks again every render window.
+	if ((int32_t)(due - nextTimerTickTime) < 0 || (int32_t)(due - now) <= 0) {
+		midiClockOutTickScheduled = true;
+		timeNextMIDIClockOutTick = due;
+	}
+	else {
+		midiClockOutTickScheduled = false;
+	}
+}
+
 void PlaybackHandler::scheduleMIDIClockOutTickFromExternalClock() {
 	uint32_t internalTicksPer;
 	uint32_t midiClockOutTicksPer;
@@ -915,9 +1109,17 @@ void PlaybackHandler::scheduleMIDIClockOutTickFromExternalClock() {
 	uint32_t internalTicksPerInput;
 	getInternalTicksToInputTicksRatio(&inputTicksPer, &internalTicksPerInput);
 
-	auto result = computeExternalClockSchedule(lastMIDIClockOutTickDone, lastInputTickReceived, internalTicksPer,
-	                                           midiClockOutTicksPer, inputTicksPer, internalTicksPerInput,
-	                                           timePerInputTickMovingAverage, timeLastInputTicks[0]);
+	// Rudement: MIDI clock out offset (SETTINGS > MIDI > CLOCK > OFFSET) moves each outgoing clock against the
+	// incoming one. 0 is the stock path, untouched.
+	const int32_t offsetSamples = getMIDIClockOutOffsetSamples();
+	auto result = (offsetSamples == 0)
+	                  ? computeExternalClockSchedule(lastMIDIClockOutTickDone, lastInputTickReceived, internalTicksPer,
+	                                                 midiClockOutTicksPer, inputTicksPer, internalTicksPerInput,
+	                                                 timePerInputTickMovingAverage, timeLastInputTicks[0])
+	                  : computeExternalClockScheduleWithOffset(
+	                        lastMIDIClockOutTickDone, lastInputTickReceived, internalTicksPer, midiClockOutTicksPer,
+	                        inputTicksPer, internalTicksPerInput, timePerInputTickMovingAverage, timeLastInputTicks[0],
+	                        offsetSamples, AudioEngine::audioSampleTimer);
 
 	// Burst guard (issue #3587). A blocking operation such as a song load or save stalls MIDI servicing, so incoming
 	// clocks pile up in the input buffer and are then drained in a tight loop, each one wanting to emit an output
@@ -934,9 +1136,20 @@ void PlaybackHandler::scheduleMIDIClockOutTickFromExternalClock() {
 		                              / ((uint64_t)midiClockOutTicksPer * internalTicksPerInput);
 		uint32_t timeSinceLastSent = AudioEngine::audioSampleTimer - timeLastMIDIClockOutTickSent;
 		if (timeSinceLastSent < (timePerMIDIOutTick >> 1)) {
+			if (offsetSamples != 0) {
+				// With an offset the counter may be deliberately ahead of the input, so a resync would send ticks
+				// again. Hold this one back to half a tick after the last instead.
+				midiClockOutTickScheduled = true;
+				timeNextMIDIClockOutTick = timeLastMIDIClockOutTickSent + (uint32_t)(timePerMIDIOutTick >> 1);
+				return;
+			}
 			resyncMIDIClockOutTicksToInternalTicks();
 			return;
 		}
+	}
+
+	if (result.action == ClockScheduleAction::Schedule) {
+		midiClockOutRealign = false; // Fix #20: nothing owed: lined up again
 	}
 
 	switch (result.action) {
@@ -960,6 +1173,7 @@ void PlaybackHandler::doMIDIClockOutTick() {
 	midiClockOutTickScheduled = false;
 	lastMIDIClockOutTickDone++;
 	timeLastMIDIClockOutTickSent = AudioEngine::audioSampleTimer;
+	midiClockOutStarted = true;
 	if (skipMidiClocks) {
 		skipMidiClocks--;
 	}
@@ -997,6 +1211,7 @@ void PlaybackHandler::actionSwungTick() {
 
 			lastTriggerClockOutTickDone = -1;
 			lastMIDIClockOutTickDone = -1;
+			midiClockOutStarted = false;
 
 			// May not call audio routine during this, cos that'd try doing ticks before everything's set up
 			currentPlaybackMode->resetPlayPos(
@@ -1488,13 +1703,51 @@ void PlaybackHandler::doSongSwap(bool preservePlayPosition) {
 
 			// Any MIDI or gate notes wouldn't be stopped by our killAllVoices() call below
 			currentSong->stopAllMIDIAndGateNotesPlaying();
+
+			// Fix #39: that skips synth clips (their voices are killed or tailed below) - but a synth or kit row with
+			// SOUND > MIDI > CHANNEL set has notes on in the MIDI gear too, and nothing would ever turn them off: the
+			// Virus held a note after a song change. Release whatever the old song still has on at its outputs, as
+			// Stop does. Live notes are left alone.
+			releaseHangingMidiOut(currentSong);
 		}
 	}
 
-	// Swap stuff over
-	AudioEngine::killAllVoices(true);
+	// Fix #20 (review 13.4): with a Clock Out Offset, the clock out runs ahead of (negative) or behind (positive) the
+	// song's own ticks. The reset below would throw that away - a +40 ms offset lost the clocks still waiting to go
+	// out, so the follower slipped ~2 clocks per song change. Carry how far ahead/behind it is across the swap
+	// instead, so the clock stream carries on as if no song change happened. If the new song has a different offset,
+	// the clock then slides to it (later = a short pause, earlier = a quick run), never gaining or losing a clock.
+	bool carryClockOut = false;
+	int64_t clockOutLead = 0;
+	if (currentSong != nullptr && preLoadedSong != nullptr && isEitherClockActive()
+	    && currentlySendingMIDIOutputClocks()
+	    && (currentSong->midiClockOutOffsetMs != 0 || preLoadedSong->midiClockOutOffsetMs != 0)) {
+		carryClockOut = true;
+		clockOutLead = lastMIDIClockOutTickDone + 1 - getMIDIClockOutTicksAtReference();
+	}
+
+	// Fix #8 (reviews 11.3 / 13.2): a Kit Repeat / Elixir roll held on the stutter knob through the swap points at the
+	// old song's clip, kit and drum. End it now, while they still exist, so its note-off reaches the old kit before
+	// its voices are killed or handed to the song tail.
+	deluge::elixir_roll::end();
+
+	// Swap stuff over. With Song change tails on, the old song is released rather than killed and keeps ringing
+	// under the new one for a few seconds (only while playing - a stopped swap has nothing to ring out).
+	bool tailing = false;
+	if (currentSong != nullptr && isEitherClockActive()) {
+		tailing = AudioEngine::beginSongTail(currentSong);
+	}
+	if (!tailing) {
+		AudioEngine::killAllVoices(true);
+	}
 	midiFollow.clearStoredClips(); // need to clear clip pointers stored for previous song
 	morph.clear();                 // same reason: every delta points into the previous song
+	// Fix #5: and so does every Temp Hold entry. A hold still open (SHIFT or the footswitch down
+	// through a song change) starts afresh in the new song rather than restoring into the old one.
+	deluge::modulation::temp_hold::tempHold.abandon();
+	// Fix #6 (review 4.2): Track Edit (and its menu, if a NEXT_SONG command or song launch caught it open) points
+	// at the previous song's clips and tracks. Forget it before the song goes; the new song starts with it off.
+	deluge::model::track_link::forgetSong();
 	currentSong = preLoadedSong;
 	morph.adoptPending(); // the loaded song's saved morph slots, now that it is current
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
@@ -1527,6 +1780,12 @@ void PlaybackHandler::doSongSwap(bool preservePlayPosition) {
 
 			lastTriggerClockOutTickDone = -1;
 			lastMIDIClockOutTickDone = -1;
+			if (carryClockOut) { // Fix #20
+				lastMIDIClockOutTickDone += clockOutLead;
+				if (currentSong->midiClockOutOffsetMs == 0) {
+					midiClockOutRealign = true;
+				}
+			}
 
 			// Set it so the tick which we're gonna do right now, at the start of the new song, has 0 increment
 			swungTicksTilNextEvent = 0;
@@ -3342,6 +3601,263 @@ void PlaybackHandler::pitchBendReceived(MIDICable& cable, uint8_t channel, uint8
 	dealingWithReceivedMIDIPitchBendRightNow = false;
 }
 
+namespace {
+/// Knob Layer state. lastValue is where each controller knob was last known to be (from what it sent, or
+/// what we sent it); only movement from there counts. -1 = not known yet.
+MIDICable* knobLayerCable = nullptr;
+int16_t knobLayerLastValue[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+int16_t knobLayerLastSent[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+uint32_t knobLayerLastTurned[16] = {};
+
+/// The E16 Elixir scene: CC 20-83 on channel 16 (see menu_item/elixir/elixir.h). What we last sent each knob,
+/// when each was last turned, and the layout / names last sent.
+namespace elixir_cc = deluge::gui::menu_item::elixir;
+int16_t elixirCcLastSent[elixir_cc::kNumCcs];
+uint32_t elixirCcLastTurned[elixir_cc::kNumCcs] = {};
+uint32_t elixirCcSignature = 0xFFFFFFFFu;
+bool elixirNamesDue = true;
+void elixirCcForgetSent() {
+	for (int16_t& v : elixirCcLastSent) {
+		v = -1;
+	}
+}
+
+/// Knob Layer and Elixir CCs that arrived while the card routine had the floor (fix #11). Every card read yields
+/// to the MIDI routine while it waits, including the reads of a preset or song load, when the knobs' target can
+/// be half swapped. Stock holds the gold knobs back at those moments (interpretEncoders); these CCs reach the same
+/// gold-knob and Elixir code, so they are held back too: the latest value of each knob waits here and is applied
+/// by the feedback task, which never runs inside the card routine. -1 = nothing waiting.
+int16_t knobLayerDeferred[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+std::array<int16_t, elixir_cc::kNumCcs> elixirCcDeferred = [] {
+	std::array<int16_t, elixir_cc::kNumCcs> a{};
+	a.fill(-1);
+	return a;
+}();
+
+/// True while it is not safe to act on a Knob Layer / Elixir CC: inside the card routine, as for the gold knobs.
+/// Same exception as stock's gold knobs: while a song loads in the background with the old one still playing
+/// (launch armed), the current song is whole and the knobs keep working.
+bool knobLayerMustWait() {
+	return sdRoutineLock && currentUIMode != UI_MODE_LOADING_SONG_UNESSENTIAL_SAMPLES_ARMED;
+}
+
+void elixirCcClearDeferred() {
+	elixirCcDeferred.fill(-1);
+}
+
+/// A knob's new position: only the movement from where it was last known to be counts.
+void knobLayerApply(MIDICable& cable, int32_t index, int32_t value) {
+	int16_t& last = knobLayerLastValue[index];
+	const int32_t offset = (last < 0) ? 0 : (value - last);
+	last = static_cast<int16_t>(value);
+	if (offset != 0) {
+		if (getCurrentUI() == &soundEditor) {
+			soundEditor.knobLayerCC(index, offset, value);
+		}
+		else {
+			view.knobLayerCC(cable, index, index + 1, offset);
+		}
+	}
+}
+
+/// Knob Layer names: the 16 labels and a title, sent to the controller as one SysEx message whenever what the
+/// knobs control changes, and when the controller asks (F0 00 21 7B 01 4B 00 F7, sent as it opens its knob page).
+/// F0 00 21 7B 01 4B 01, 16 x 4 characters (space-padded), up to 15 title characters, F7.
+/// 00 21 7B is Synthstrom's ID; 01 the Deluge; 4B ('K') Knob Layer names; then 00 = request, 01 = the names.
+/// Nothing is repeated on a timer: the E16 redraws its header on every SysEx it gets, which flickers.
+constexpr int32_t kKnobNamesTitleLength = 15;
+constexpr int32_t kKnobNamesHeader = 7;
+constexpr int32_t kKnobNamesMaxBytes = kKnobNamesHeader + 16 * 4 + kKnobNamesTitleLength + 1;
+uint8_t knobNamesSent[kKnobNamesMaxBytes];
+int32_t knobNamesSentLength = 0;
+uint32_t knobNamesSignature = 0;
+bool knobNamesRequested = false;
+
+uint32_t mixSignature(uint32_t h, uintptr_t v) {
+	return (h ^ static_cast<uint32_t>(v)) * 16777619u;
+}
+
+void knobLayerSendNames(bool inMenu) {
+	// What each knob controls - a menu setting, or a param's name - plus whose knobs they are.
+	uint32_t signature = 2166136261u;
+	signature = mixSignature(signature, inMenu ? 1 : 2);
+	signature = mixSignature(
+	    signature, inMenu ? reinterpret_cast<uintptr_t>(soundEditor.getCurrentMenuItem())
+	                      : reinterpret_cast<uintptr_t>(view.activeModControllableModelStack.modControllable));
+	signature = mixSignature(signature, reinterpret_cast<uintptr_t>(getCurrentOutput()));
+	for (int32_t i = 0; i < 16; i++) {
+		signature = mixSignature(signature, inMenu ? reinterpret_cast<uintptr_t>(soundEditor.knobLayerTarget(i))
+		                                           : reinterpret_cast<uintptr_t>(view.knobLayerName(i)));
+	}
+	const bool changed = signature != knobNamesSignature;
+	const bool due = knobNamesRequested;
+	if (!changed && !due) {
+		return;
+	}
+	knobNamesSignature = signature;
+	knobNamesRequested = false;
+
+	uint8_t message[kKnobNamesMaxBytes] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x4B, 0x01};
+	int32_t length = kKnobNamesHeader;
+	namespace kl = deluge::gui::knob_layer;
+	for (int32_t i = 0; i < 16; i++) {
+		char label[kl::kLabelLength + 1];
+		if (inMenu) {
+			kl::labelFromMenuItem(soundEditor.knobLayerTarget(i), label);
+			// The LFO / envelope grids: its number, then three letters of the setting ("1SHA", "3ATK").
+			const int32_t row = soundEditor.knobLayerRow(i);
+			if (row > 0 && label[0] != '\0') {
+				label[3] = label[2];
+				label[2] = label[1];
+				label[1] = label[0];
+				label[0] = static_cast<char>('0' + row);
+				label[kl::kLabelLength] = '\0';
+				if (label[1] == '\0') {
+					label[2] = label[3] = '\0';
+				}
+				else if (label[2] == '\0') {
+					label[3] = '\0';
+				}
+			}
+		}
+		else {
+			kl::labelFromName(view.knobLayerName(i), label);
+		}
+		bool ended = false;
+		for (int32_t c = 0; c < kl::kLabelLength; c++) {
+			ended = ended || label[c] == '\0';
+			const char ch = ended ? ' ' : label[c];
+			message[length++] = (ch >= 0x20 && ch <= 0x7E) ? static_cast<uint8_t>(ch) : '?';
+		}
+	}
+	char title[kKnobNamesTitleLength + 1] = "";
+	if (inMenu && soundEditor.knobLayerTitle() != nullptr) {
+		std::strncpy(title, soundEditor.knobLayerTitle(), kKnobNamesTitleLength);
+		title[kKnobNamesTitleLength] = '\0';
+	}
+	else if (inMenu) {
+		MenuItem* current = soundEditor.getCurrentMenuItem();
+		if (current != nullptr) {
+			const std::string_view t = current->getTitle();
+			const size_t n = std::min(t.size(), static_cast<size_t>(kKnobNamesTitleLength));
+			std::memcpy(title, t.data(), n);
+			title[n] = '\0';
+		}
+	}
+	else {
+		view.knobLayerTitle(title, sizeof(title));
+	}
+	for (int32_t c = 0; title[c] != '\0' && c < kKnobNamesTitleLength; c++) {
+		const char ch = title[c];
+		message[length++] = (ch >= 0x20 && ch <= 0x7E) ? static_cast<uint8_t>(ch) : '?';
+	}
+	message[length++] = 0xF7;
+
+	if (!due && length == knobNamesSentLength && std::memcmp(message, knobNamesSent, length) == 0) {
+		return; // a different job with the same names: nothing new to show
+	}
+	knobLayerCable->sendSysex(message, length);
+	std::memcpy(knobNamesSent, message, length);
+	knobNamesSentLength = length;
+}
+} // namespace
+
+void PlaybackHandler::knobLayerFeedbackRoutine() {
+	if (knobLayerCable == nullptr || !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::KnobLayer)) {
+		// Switched off: nothing held back from the card routine may land later.
+		for (int16_t& v : knobLayerDeferred) {
+			v = -1;
+		}
+		elixirCcClearDeferred();
+		return;
+	}
+
+	// Turns that came in during the card routine (fix #11). This task never runs inside it, so the preset or song
+	// that was loading has finished swapping in; they land on whatever the knobs point at now, as stock's held-back
+	// gold-knob turns do.
+	for (int32_t i = 0; i < 16; i++) {
+		const int16_t v = knobLayerDeferred[i];
+		if (v >= 0) {
+			knobLayerDeferred[i] = -1;
+			knobLayerApply(*knobLayerCable, i, v);
+		}
+	}
+	for (int32_t i = 0; i < elixir_cc::kNumCcs; i++) {
+		const int16_t v = elixirCcDeferred[i];
+		if (v >= 0) {
+			elixirCcDeferred[i] = -1;
+			elixir_cc::ccReceived(elixir_cc::kCcFirst + i, v);
+		}
+	}
+
+	const bool inMenu = (getCurrentUI() == &soundEditor);
+	if (!inMenu && getCurrentUI() != getRootUI()) {
+		return; // a browser, a popup UI... - nothing for the knobs
+	}
+	for (int32_t i = 0; i < 16; i++) {
+		// Leave a knob alone while it's being turned, so the two don't fight; it gets its value once it stops.
+		if (AudioEngine::audioSampleTimer - knobLayerLastTurned[i] < static_cast<uint32_t>(kSampleRate / 6)) {
+			continue;
+		}
+		const int32_t v = inMenu ? soundEditor.knobLayerValue(i) : view.knobLayerValue(i);
+		if (v < 0 || v == knobLayerLastSent[i]) {
+			continue;
+		}
+		knobLayerCable->sendCC(15, i + 1, v);
+		knobLayerLastSent[i] = static_cast<int16_t>(v);
+		knobLayerLastValue[i] = static_cast<int16_t>(v); // the controller's knob now sits here
+	}
+	knobLayerSendNames(inMenu);
+
+	// The Elixir scene: every knob's value, sent when it changes; and, when the layout changes (another row,
+	// another drum type, another FX type) or the E16 asks, every value again and the knobs' names, a page at a time.
+	int16_t values[elixir_cc::kNumCcs];
+	char names[elixir_cc::kNumCcs][4];
+	const uint32_t signature = elixir_cc::ccValues(values, names);
+	if (signature != elixirCcSignature) {
+		elixirCcSignature = signature;
+		elixirCcForgetSent();
+		elixirNamesDue = true;
+	}
+	for (int32_t i = 0; i < elixir_cc::kNumCcs; i++) {
+		if (AudioEngine::audioSampleTimer - elixirCcLastTurned[i] < static_cast<uint32_t>(kSampleRate / 6)) {
+			continue;
+		}
+		if (values[i] < 0 || values[i] == elixirCcLastSent[i]) {
+			continue;
+		}
+		knobLayerCable->sendCC(15, elixir_cc::kCcFirst + i, values[i]);
+		elixirCcLastSent[i] = values[i];
+	}
+	if (elixirNamesDue) {
+		elixirNamesDue = false;
+		// F0 00 21 7B 01 4B 04, page, 16 x 4 characters, F7
+		for (int32_t page = 0; page < elixir_cc::kNumCcs / 16; page++) {
+			uint8_t message[8 + 16 * 4 + 1];
+			const uint8_t header[] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x4B, 0x04, static_cast<uint8_t>(page)};
+			std::memcpy(message, header, sizeof(header));
+			for (int32_t k = 0; k < 16; k++) {
+				for (int32_t c = 0; c < 4; c++) {
+					const char ch = names[page * 16 + k][c];
+					message[8 + k * 4 + c] = static_cast<uint8_t>((ch >= 32 && ch < 127) ? ch : ' ');
+				}
+			}
+			message[sizeof(message) - 1] = 0xF7;
+			knobLayerCable->sendSysex(message, sizeof(message));
+		}
+	}
+}
+
+void PlaybackHandler::knobLayerNamesRequested(MIDICable& cable) {
+	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::KnobLayer)) {
+		return;
+	}
+	knobLayerCable = &cable;
+	knobNamesRequested = true; // the next feedback tick sends them
+	elixirCcForgetSent();      // and the Elixir scene's values and names
+	elixirNamesDue = true;
+}
+
 void PlaybackHandler::midiCCReceived(MIDICable& cable, uint8_t channel, uint8_t ccNumber, uint8_t value,
                                      bool* doingMidiThru) {
 	// true only if it's an MPE member channel, and therefore only used for per note expression
@@ -3352,6 +3868,42 @@ void PlaybackHandler::midiCCReceived(MIDICable& cable, uint8_t channel, uint8_t 
 	}
 	else {
 		int32_t channelOrZone = cable.ports[MIDI_DIRECTION_INPUT_TO_DELUGE].channelToZone(channel);
+		// Knob Layer: CC 1-16 on channel 16 are sixteen knobs that follow what you are doing - the open menu's
+		// settings, or else the sixteen gold-knob positions. They go nowhere else while the switch is on.
+		if (channel == 15 && ccNumber >= 1 && ccNumber <= 16
+		    && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::KnobLayer)) {
+			// Only how far each knob moved counts, never where it is, so nothing jumps to the controller's
+			// position. The first message from a knob just marks where it starts.
+			knobLayerCable = &cable;
+			knobLayerLastTurned[ccNumber - 1] = AudioEngine::audioSampleTimer;
+			knobLayerLastSent[ccNumber - 1] = -1; // send the result back once the knob stops
+			if (knobLayerMustWait()) {
+				// Inside the card routine (a preset or song may be half loaded): keep the newest position; the
+				// feedback task applies it once the card routine is done. The baseline isn't moved, so the whole
+				// turn still counts then.
+				knobLayerDeferred[ccNumber - 1] = value;
+				return;
+			}
+			knobLayerDeferred[ccNumber - 1] = -1; // this message carries the whole turn from the old baseline
+			knobLayerApply(cable, ccNumber - 1, value);
+			return;
+		}
+		// The E16 Elixir scene: CC 20-83 on channel 16 set Elixir settings (absolute). They go nowhere else while
+		// the Knob Layer switch is on.
+		if (channel == 15 && ccNumber >= elixir_cc::kCcFirst && ccNumber < elixir_cc::kCcFirst + elixir_cc::kNumCcs
+		    && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::KnobLayer)) {
+			knobLayerCable = &cable;
+			elixirCcLastTurned[ccNumber - elixir_cc::kCcFirst] = AudioEngine::audioSampleTimer;
+			elixirCcLastSent[ccNumber - elixir_cc::kCcFirst] = -1; // send the result back once the knob stops
+			if (knobLayerMustWait()) {
+				// Absolute value: the newest one waits for the feedback task (see knobLayerDeferred).
+				elixirCcDeferred[ccNumber - elixir_cc::kCcFirst] = value;
+				return;
+			}
+			elixirCcDeferred[ccNumber - elixir_cc::kCcFirst] = -1;
+			elixir_cc::ccReceived(ccNumber, value);
+			return;
+		}
 		// If the SoundEditor is the active UI, give it first dibs on the message
 		if (getCurrentUI() == &soundEditor && soundEditor.midiCCReceived(cable, channelOrZone, ccNumber, value)) {
 			return;

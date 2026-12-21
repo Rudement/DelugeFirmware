@@ -25,6 +25,18 @@ class Deserializer;
 
 namespace deluge::modulation::midi_fx {
 
+/// Community Features > Rudement upgrades > MIDI FX. Off bypasses every effect in the MIDI FX menu -
+/// Velocity, Gate, Retrig, Delay, Strum, Spread, Spice, Stochastic, Harmonize, Loop Remix, Groove and
+/// Play FX - so a song plays exactly as written. Nothing is changed or reset: the song keeps its
+/// values, saves them untouched, and they come back the moment the switch is On. Strum, Harmonize,
+/// Loop Remix and Groove also keep their own switches, and need both. Generate is not gated: it
+/// writes notes rather than transforming them.
+///
+/// Only the note-on side is gated. The pending note-offs, delay tails and retrig rolls already
+/// running when the switch goes Off still finish (each effect's tick/render/flush is deliberately
+/// ungated), so switching mid-note never strands a note.
+[[nodiscard]] bool masterSwitchOn();
+
 /// Per-clip MIDI FX settings, mirroring `ArpeggiatorSettings`.
 ///
 /// Per-clip with an instrument-level default, exactly like `arpSettings` — see
@@ -56,6 +68,10 @@ public:
 	/// this build opens with its effects on in an older build of the fork. finishReading() is what
 	/// turns a saved 0 back into true.
 	bool enabled{true};
+
+	/// `enabled` and the Community Features switch (masterSwitchOn). What every effect asks before
+	/// it changes a note.
+	[[nodiscard]] bool isOn() const { return enabled && masterSwitchOn(); }
 
 	/// Velocity offset, −64..+63, added to the note's original velocity and clamped to 1..127.
 	///

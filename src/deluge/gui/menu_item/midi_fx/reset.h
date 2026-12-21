@@ -259,7 +259,7 @@ inline void midiFxApplyDefaults(ResetTarget target) {
 		clip->loopRemix = {};
 		for (int32_t i = 0; i < clip->noteRows.getNumElements(); i++) {
 			NoteRow* row = clip->noteRows.getElement(i);
-			playFxTempHoldNoteRow(row);
+			playFxTempHoldNoteRow(clip, row);
 			row->loopRemix = {};
 		}
 	}
@@ -269,7 +269,7 @@ inline void midiFxApplyDefaults(ResetTarget target) {
 		clip->groove = {};
 		for (int32_t i = 0; i < clip->noteRows.getNumElements(); i++) {
 			NoteRow* row = clip->noteRows.getElement(i);
-			playFxTempHoldNoteRow(row);
+			playFxTempHoldNoteRow(clip, row);
 			row->groove = {};
 		}
 	}

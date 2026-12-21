@@ -30,6 +30,9 @@
 #include "model/consequence/consequence_note_existence.h"
 #include "model/drum/drum_name.h"
 #include "model/drum/gate_drum.h"
+#include "model/drum/midi_drum.h"
+#include "modulation/midi/midi_param.h"
+#include "modulation/midi/midi_param_collection.h"
 #include "model/instrument/kit.h"
 #include "model/iterance/iterance_migration.h"
 #include "model/note/copied_note_row.h"
@@ -63,6 +66,21 @@ extern "C" {
 
 namespace {
 
+/// How much of the phrase a row's read head covers in one loop under Play FX's rate. The whole
+/// loop at the clock's rate or faster; slower, only the part it gets through before the loop
+/// resyncs it - /2 covers the first half and the rest falls off the end, as on the RS7000.
+int32_t playFxSpan(int32_t beatStretch, int32_t division, int32_t effectiveLength) {
+	const auto ratio = deluge::model::clock_division::ratioFor(division);
+	if (effectiveLength <= 0 || beatStretch <= 0
+	    || (beatStretch == InstrumentClip::kBeatStretchOff && ratio.num == ratio.den)) {
+		return effectiveLength;
+	}
+	// Where the last tick of the loop is read from, plus one. The same multiply as below.
+	const int64_t top = (static_cast<int64_t>(effectiveLength - 1) * InstrumentClip::kBeatStretchOff * ratio.num)
+	                    / (static_cast<int64_t>(beatStretch) * ratio.den);
+	return top + 1 < effectiveLength ? static_cast<int32_t>(top + 1) : effectiveLength;
+}
+
 /// Where in the phrase a row should be read, given where the clock actually is - the Play FX
 /// transform, in one place.
 ///
@@ -73,7 +91,8 @@ namespace {
 /// see docs/PLAY-FX-SEQUENCER-DESIGN.md.
 int32_t playFxAdjustedPos(int32_t clockShift, int32_t beatStretch, int32_t division, int32_t pos,
                           int32_t effectiveLength) {
-	if (effectiveLength <= 0) {
+	// MIDI FX switched off in Community Features: Play FX is bypassed, the phrase reads as written.
+	if (effectiveLength <= 0 || !deluge::modulation::midi_fx::masterSwitchOn()) {
 		return pos;
 	}
 
@@ -96,12 +115,18 @@ int32_t playFxAdjustedPos(int32_t clockShift, int32_t beatStretch, int32_t divis
 	}
 
 	if (clockShift != 0) {
+		// Wrapped inside the part of the phrase the head actually covers, not the whole loop. Slower
+		// than the clock that is less than the loop, and wrapping at the loop put the head on
+		// shift...span+shift - never back to 0, so the downbeat never played (fix #34, George's
+		// call: the shift rotates the slowed phrase). At the clock's rate or faster it is the loop,
+		// exactly as before.
+		const int32_t span = playFxSpan(beatStretch, division, effectiveLength);
 		pos += clockShift;
 		// Wrapped both ways: a negative shift near the top of the loop reads from the end of it,
 		// which is what "the phrase plays early" has to mean in a loop.
-		pos %= effectiveLength;
+		pos %= span;
 		if (pos < 0) {
-			pos += effectiveLength;
+			pos += span;
 		}
 	}
 
@@ -125,16 +150,19 @@ loopRemixMapping(const deluge::modulation::midi_fx::loop_remix::Slot& slot, bool
 	namespace lr = deluge::modulation::midi_fx::loop_remix;
 	const lr::Settings& live = slot.live;
 	if (!live.active || playingReversed || independentLength || hasDrone
-	    || runtimeFeatureSettings.get(RuntimeFeatureSettingType::LoopRemix) != RuntimeFeatureStateToggle::On) {
+	    || runtimeFeatureSettings.get(RuntimeFeatureSettingType::LoopRemix) != RuntimeFeatureStateToggle::On
+	    || !deluge::modulation::midi_fx::masterSwitchOn()) {
 		return lr::Mapping{pos, 2147483647, -1, false, false};
 	}
 	return lr::map(pos, effectiveLength, live);
 }
 
-/// Groove plays only with its Community Features switch on. Off leaves every clip exactly as written,
-/// and a song's saved grooves come straight back the moment it is turned on again.
+/// Groove plays only with its Community Features switch on - and MIDI FX's, whose menu it lives in. Off
+/// leaves every clip exactly as written, and a song's saved grooves come straight back the moment it is
+/// turned on again.
 bool grooveApplies() {
-	return runtimeFeatureSettings.get(RuntimeFeatureSettingType::Groove) == RuntimeFeatureStateToggle::On;
+	return runtimeFeatureSettings.get(RuntimeFeatureSettingType::Groove) == RuntimeFeatureStateToggle::On
+	       && deluge::modulation::midi_fx::masterSwitchOn();
 }
 
 /// Groove's settings for a row: the drum's own on a Kit, the Clip's otherwise - Loop Remix's split. The
@@ -205,6 +233,93 @@ NoteRow::NoteRow(int16_t newY) {
 
 NoteRow::~NoteRow() {
 	deleteOldDrumNames(false);
+	if (knobParams) {
+		knobParams->~ParamManagerForTimeline();
+		delugeDealloc(knobParams);
+		knobParams = nullptr;
+	}
+}
+
+// ---- MIDI Row Knobs automation ---------------------------------------------------------------------------------
+
+namespace {
+ParamManagerForTimeline* newKnobParamManager() {
+	void* memory = GeneralMemoryAllocator::get().allocMaxSpeed(sizeof(ParamManagerForTimeline));
+	if (!memory) {
+		return nullptr;
+	}
+	return new (memory) ParamManagerForTimeline();
+}
+
+void deleteKnobParamManager(ParamManagerForTimeline* manager) {
+	manager->~ParamManagerForTimeline();
+	delugeDealloc(manager);
+}
+
+MIDIParamCollection* knobCollection(ParamManagerForTimeline* manager) {
+	return manager ? static_cast<MIDIParamCollection*>(manager->summaries[0].paramCollection) : nullptr;
+}
+} // namespace
+
+ParamManagerForTimeline* NoteRow::getOrCreateKnobParams() {
+	if (knobParams) {
+		return knobParams;
+	}
+	ParamManagerForTimeline* manager = newKnobParamManager();
+	if (!manager) {
+		return nullptr;
+	}
+	if (manager->setupMIDI() != Error::NONE) {
+		deleteKnobParamManager(manager);
+		return nullptr;
+	}
+	knobCollection(manager)->isRowKnobs = true;
+	knobParams = manager;
+	return knobParams;
+}
+
+bool NoteRow::knobParamsInUse() const {
+	return knobParams && knobParams->summaries[0].paramCollection && drum && drum->type == DrumType::MIDI;
+}
+
+bool NoteRow::hasKnobAutomation() const {
+	MIDIParamCollection* collection = knobCollection(knobParams);
+	if (!collection) {
+		return false;
+	}
+	for (int32_t i = 0; i < collection->params.getNumElements(); i++) {
+		if (collection->params.getElement(i)->param.isAutomated()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+ModelStackWithThreeMainThings* NoteRow::addKnobParams(ModelStackWithNoteRow const* modelStack) {
+	return modelStack->addOtherTwoThings(static_cast<MIDIDrum*>(drum), knobParams);
+}
+
+void NoteRow::knobParamsSetPlayPos(ModelStackWithNoteRow* modelStack, uint32_t pos) {
+	if (!knobParamsInUse() || !knobParams->mightContainAutomation()) {
+		return;
+	}
+	ModelStackWithThreeMainThings* modelStackWithThreeMainThings = addKnobParams(modelStack);
+	knobParams->setPlayPos(pos, modelStackWithThreeMainThings,
+	                       modelStackWithThreeMainThings->isCurrentlyPlayingReversed());
+}
+
+void NoteRow::knobParamsNotifyPingpong(ModelStackWithNoteRow* modelStack) {
+	if (!knobParamsInUse()) {
+		return;
+	}
+	knobParams->notifyPingpongOccurred(addKnobParams(modelStack));
+}
+
+void NoteRow::knobParamsExpectNoFurtherTicks(ModelStackWithNoteRow* modelStack) {
+	if (!knobParamsInUse()) {
+		return;
+	}
+	knobParams->expectNoFurtherTicks(addKnobParams(modelStack));
 }
 
 void NoteRow::deleteParamManager(bool shouldUpdatePointer) {
@@ -239,6 +354,16 @@ Error NoteRow::beenCloned(ModelStackWithNoteRow* modelStack, bool shouldFlattenR
 	    (shouldFlattenReversing && getEffectiveSequenceDirectionMode(modelStack) == SequenceDirection::REVERSE);
 
 	int32_t reverseWithLength = flatteningReversingNow ? effectiveLength : 0;
+
+	// MIDI Row Knobs: the shallow copy still points at the original row's knob automation - give it its own.
+	if (knobParams) {
+		ParamManagerForTimeline* original = knobParams;
+		knobParams = newKnobParamManager();
+		if (knobParams && knobParams->cloneParamCollectionsFrom(original, true, true, reverseWithLength) != Error::NONE) {
+			deleteKnobParamManager(knobParams);
+			knobParams = nullptr; // Out of RAM: the copy just goes without knob automation
+		}
+	}
 
 	Error error = paramManager.beenCloned(reverseWithLength); // TODO: flatten reversing here too
 
@@ -2007,7 +2132,12 @@ void NoteRow::stopCurrentlyPlayingNote(ModelStackWithNoteRow* modelStack, bool a
 	if (!sequenced) {
 		return;
 	}
-	if (actuallySoundChange) {
+	// Strum may still be holding this row's note-on back. Drop it with the note: left in the queue it
+	// would fire after this stop, and nothing would ever turn it off (review 3.1). And if it was still
+	// waiting, its note-on never went out, so there is no note-off to send either - one sent now would
+	// go to whatever pitch this row played last, or cut a live note on the same key.
+	const bool strumStillWaiting = static_cast<InstrumentClip*>(modelStack->getTimelineCounter())->strumDropRow(this);
+	if (actuallySoundChange && !strumStillWaiting) {
 		playNote(false, modelStack, note);
 	}
 	// Clear this row's playback note-preview white (254) whenever it stops being sequenced — regardless
@@ -2163,7 +2293,8 @@ void NoteRow::renderRow(TimelineView* editorScreen, RGB rowColour, RGB rowTailCo
 				// otherwise, mark notes that have non-default probability or iterance in the same yellow the Note
 				// Editor uses (upstream 1.3 RC), so an altered step looks the same on the grid as it does in there.
 				// Fill is left out: outside Fill mode it has no effect, and in Fill mode it has its own colours above.
-				else if (drewNote
+				// Altered notes switch Off: stock, yellow only inside the Note Editor (fix #30).
+				else if (drewNote && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::AlteredNoteShading)
 				         && (note->getProbability() != kNumProbabilityValues
 				             || note->getIterance() != kDefaultIteranceValue)) {
 					pixel = deluge::gui::colours::yellow;
@@ -2296,6 +2427,16 @@ int32_t NoteRow::processCurrentPos(ModelStackWithNoteRow* modelStack, int32_t ti
 		ticksTilNextParamManagerEvent = paramManager.ticksTilNextEvent;
 	}
 
+	// MIDI Row Knobs: the row's knob automation plays out as CCs. MIDI can't interpolate per sample, so by ticks.
+	if (knobParamsInUse() && knobParams->mightContainAutomation()) {
+		ModelStackWithThreeMainThings* modelStackWithKnobs = addKnobParams(modelStack);
+		if (didPingpong) {
+			knobParams->notifyPingpongOccurred(modelStackWithKnobs);
+		}
+		knobParams->processCurrentPos(modelStackWithKnobs, ticksSinceLast, playingReversedNow, didPingpong, false);
+		ticksTilNextParamManagerEvent = std::min(ticksTilNextParamManagerEvent, knobParams->ticksTilNextEvent);
+	}
+
 	int32_t ticksTilNextNoteEvent = 2147483647;
 	int32_t effectiveCurrentPos = modelStack->getLastProcessedPos(); // May have got incremented above
 
@@ -2314,9 +2455,13 @@ int32_t NoteRow::processCurrentPos(ModelStackWithNoteRow* modelStack, int32_t ti
 	// On a Kit the row owns these, because a row is a drum and moving one drum against the others is
 	// the useful thing. On a melodic clip a row is a pitch, so the Clip owns them there.
 	const bool perRow = clip->output != nullptr && clip->output->type == OutputType::KIT;
-	const int32_t clockShift = perRow ? playFxClockShift : clip->playFxClockShift;
-	const int32_t beatStretch = perRow ? playFxBeatStretch : clip->playFxBeatStretch;
-	const int32_t division = perRow ? playFxDivision : clip->playFxDivision;
+	// MIDI FX switched off in Community Features: neutral Play FX, so the row reads as written and wakes
+	// at the clip's own rate. The values stay in the clip/row for when it is switched back on.
+	const bool playFxOn = deluge::modulation::midi_fx::masterSwitchOn();
+	const int32_t clockShift = !playFxOn ? 0 : perRow ? playFxClockShift : clip->playFxClockShift;
+	const int32_t beatStretch =
+	    !playFxOn ? InstrumentClip::kBeatStretchOff : perRow ? playFxBeatStretch : clip->playFxBeatStretch;
+	const int32_t division = !playFxOn ? 0 : perRow ? playFxDivision : clip->playFxDivision;
 	const auto rateRatio = deluge::model::clock_division::ratioFor(division);
 	const bool stretching =
 	    (beatStretch != InstrumentClip::kBeatStretchOff || rateRatio.num != rateRatio.den) && effectiveLength > 0;
@@ -2374,6 +2519,29 @@ int32_t NoteRow::processCurrentPos(ModelStackWithNoteRow* modelStack, int32_t ti
 	loopRemixLastSlice_ = remix.slice;
 	loopRemixTranspose_ = static_cast<int16_t>(remix.transpose);
 
+	// Play FX moves where this row reads, so its phrase can end somewhere the clip knows nothing about:
+	// at x4 the phrase wraps four times a bar, and with Clock Shift it wraps off the bar line. Below,
+	// a row with nothing left before that wrap has to ask to be woken there, or it sleeps until the
+	// clip's own loop end and the notes at the top of the phrase never play (fix #33).
+	const bool playFxMoves = (stretching || clockShift != 0) && effectiveLength > 0;
+	// Where that wrap is: the end of the part of the phrase the head covers (see playFxSpan). Slower than
+	// the clock with a shift, the rotated phrase wraps there, inside the loop (fix #34).
+	const int32_t playFxWrap = playFxMoves ? playFxSpan(beatStretch, division, effectiveLength) : effectiveLength;
+
+	// Faster than the clock, the read head moves several phrase ticks per real tick, so a note that
+	// is not on that lattice gets stepped over: x8 skipped every other 16th. A note the head will be
+	// past by the next real tick is due now - at most part of one tick early, never a missed note.
+	// Only for whole steps of two or more, where the head always moves at least that far per tick, so
+	// the next wake is certain to find the note behind it and not start it twice. Forwards only, and
+	// not under Groove or Loop Remix, which move the head by their own rules.
+	int32_t playFxCatchStep = 0;
+	if (stretching && beatStretch > 0 && !grooving && remix.slice < 0 && !playingReversedNow) {
+		playFxCatchStep = (InstrumentClip::kBeatStretchOff * rateRatio.num) / (beatStretch * rateRatio.den);
+		if (playFxCatchStep < 2) {
+			playFxCatchStep = 0;
+		}
+	}
+
 	int32_t effectiveForwardPos =
 	    playingReversedNow ? (effectiveLength - effectiveCurrentPos - 1) : effectiveCurrentPos;
 
@@ -2396,6 +2564,17 @@ noFurtherNotes:
 			else if (!ticksTilNextNoteEvent) {
 				ticksTilNextNoteEvent =
 				    loopLengthIfIndependent; // Wrap from 0 up to length. Need to do this when playing reversed.
+			}
+		}
+		// Same for a row whose phrase Play FX has moved off the clip's loop: come back where the phrase
+		// wraps, in its own frame. Converted to real ticks with everything else further down.
+		else if (playFxMoves) {
+			ticksTilNextNoteEvent = effectiveCurrentPos;
+			if (!playingReversedNow) {
+				ticksTilNextNoteEvent = playFxWrap - ticksTilNextNoteEvent;
+			}
+			else if (!ticksTilNextNoteEvent) {
+				ticksTilNextNoteEvent = playFxWrap;
 			}
 		}
 	}
@@ -2480,7 +2659,7 @@ stopNote:
 				int32_t spicedLength = thisNote->length;
 				if (!thisNote->isDrone(effectiveLength)) {
 					const auto* midiFx = clip->midiFxSettingsForRow(this);
-					if (midiFx != nullptr && midiFx->enabled
+					if (midiFx != nullptr && midiFx->isOn()
 					    && midiFx->spiceAmount != deluge::modulation::midi_fx::spice::kAmountOff) {
 						spicedLength = deluge::modulation::midi_fx::spice::gateLength(
 						    thisNote->length, midiFx->spiceAmount, midiFx->spiceDice, modelStack->noteRowId,
@@ -2507,7 +2686,7 @@ stopNote:
 				// Non-kit only, like the other two halves - `drum` is null on exactly the melodic
 				// path. Drones are exempt for the reason the Spice block above gives.
 				if (clip->spreadGate != deluge::modulation::midi_fx::spread::kOff && drum == nullptr
-				    && !thisNote->isDrone(effectiveLength)) {
+				    && !thisNote->isDrone(effectiveLength) && deluge::modulation::midi_fx::masterSwitchOn()) {
 					const int32_t spreadLength = deluge::modulation::midi_fx::spread::gateLength(
 					    spicedLength, clip->spreadGate, modelStack->noteRowId, thisNote->pos);
 					int32_t maxLength = spreadLength;
@@ -2577,6 +2756,13 @@ stopNote:
 				ticksTilNextNoteEvent = noteLateEdgePos - effectiveCurrentPos;
 				if (playingReversedNow) {
 					ticksTilNextNoteEvent = -ticksTilNextNoteEvent;
+				}
+
+				// Fast Play FX: a note-off the head steps over before the next real tick is due now, or the
+				// next wake would find the following note behind it and mistake it for this one - one note
+				// never stopped, the next never started (see playFxCatchStep).
+				if (playFxCatchStep && ticksTilNextNoteEvent < playFxCatchStep) {
+					ticksTilNextNoteEvent = 0;
 				}
 
 				// If note ends right now (or even earlier, which shouldn't normally happen but let's be
@@ -2680,6 +2866,12 @@ currentlyOff:
 						nextNoteI = notes.getNumElements() - 1;
 					}
 
+					// The phrase is about to wrap inside this tick (fast Play FX): its first note is due now.
+					else if (playFxCatchStep
+					         && effectiveLength - effectiveCurrentPos + notes.getElement(0)->pos < playFxCatchStep) {
+						nextNoteI = 0;
+					}
+
 					// Otherwise, yeah, there are no further notes, so change course.
 					else {
 						goto noFurtherNotes;
@@ -2691,6 +2883,13 @@ gotValidNoteIndex:
 				Note* nextNote = (Note*)notes.getElementAddress(nextNoteI);
 				int32_t newTicksTil = nextNote->pos - effectiveCurrentPos; // Assumes we're playing forwards - it'll get
 				                                                           // modified just below otherwise
+
+				// Fast Play FX: a note the head steps over before the next real tick plays now (see
+				// playFxCatchStep). Forwards only - playFxCatchStep is 0 otherwise. A wrapped first note
+				// from just above comes out negative, which is "arrived" too.
+				if (playFxCatchStep && newTicksTil < playFxCatchStep) {
+					newTicksTil = 0;
+				}
 
 				// If playing reversed...
 				if (playingReversedNow) {
@@ -2738,12 +2937,13 @@ gotValidNoteIndex:
 					if (!nextNote->isDrone(effectiveLength)) {
 						int32_t gated = nextNote->length;
 						const auto* midiFx = clip->midiFxSettingsForRow(this);
-						if (midiFx != nullptr && midiFx->enabled
+						if (midiFx != nullptr && midiFx->isOn()
 						    && midiFx->spiceAmount != deluge::modulation::midi_fx::spice::kAmountOff) {
 							gated = deluge::modulation::midi_fx::spice::gateLength(
 							    gated, midiFx->spiceAmount, midiFx->spiceDice, modelStack->noteRowId, nextNote->pos);
 						}
-						if (clip->spreadGate != deluge::modulation::midi_fx::spread::kOff && drum == nullptr) {
+						if (clip->spreadGate != deluge::modulation::midi_fx::spread::kOff && drum == nullptr
+						    && deluge::modulation::midi_fx::masterSwitchOn()) {
 							gated = deluge::modulation::midi_fx::spread::gateLength(gated, clip->spreadGate,
 							                                                         modelStack->noteRowId,
 							                                                         nextNote->pos);
@@ -3035,7 +3235,8 @@ storePendingNoteOn:
 					// And Spread's octave on top of it, after Harmonize for the reason
 					// InstrumentClip::sendPendingNoteOn gives. This path is the buffer-full overflow,
 					// so it is the one place a note can sound without passing through there.
-					if (clip->spreadOctave != deluge::modulation::midi_fx::spread::kOff) {
+					if (clip->spreadOctave != deluge::modulation::midi_fx::spread::kOff
+					    && deluge::modulation::midi_fx::masterSwitchOn()) {
 						soundingNoteCode = static_cast<int16_t>(deluge::modulation::midi_fx::spread::octave(
 						    soundingNoteCode, clip->spreadOctave, modelStack->noteRowId, thisNote->pos));
 					}
@@ -3045,7 +3246,10 @@ storePendingNoteOn:
 					    ->sendNote(modelStackWithThreeMainThings, true, getSoundingNoteCode(), mpeValues,
 					               MIDI_CHANNEL_NONE,
 					               deluge::modulation::midi_fx::spread::velocity(
-					                   grooveVelocity(*this, modelStack, thisNote->velocity), clip->spreadVelocity,
+					                   grooveVelocity(*this, modelStack, thisNote->velocity),
+					                   deluge::modulation::midi_fx::masterSwitchOn()
+					                       ? clip->spreadVelocity
+					                       : deluge::modulation::midi_fx::spread::kOff,
 					                   modelStack->noteRowId, thisNote->pos),
 					               thisNote->length, ticksLate, samplesLate);
 				}
@@ -3159,6 +3363,9 @@ void NoteRow::trimToLength(uint32_t newLength, ModelStackWithNoteRow* modelStack
 		    modelStack->addOtherTwoThingsAutomaticallyGivenNoteRow();
 		paramManager.trimToLength(newLength, modelStackWithThreeMainThings, action);
 	}
+	if (knobParamsInUse()) {
+		knobParams->trimToLength(newLength, addKnobParams(modelStack), action);
+	}
 
 	trimNoteDataToNewClipLength(newLength, (InstrumentClip*)modelStack->getTimelineCounter(), action,
 	                            modelStack->noteRowId);
@@ -3264,6 +3471,9 @@ bool NoteRow::generateRepeats(ModelStackWithNoteRow* modelStack, uint32_t oldLoo
 	    modelStack->addOtherTwoThingsAutomaticallyGivenNoteRow();
 
 	paramManager.generateRepeats(modelStackWithThreeMainThings, oldLoopLength, newLoopLength, pingponging);
+	if (knobParamsInUse()) {
+		knobParams->generateRepeats(addKnobParams(modelStack), oldLoopLength, newLoopLength, pingponging);
+	}
 
 	InstrumentClip* clip = (InstrumentClip*)modelStack->getTimelineCounter();
 
@@ -3716,6 +3926,10 @@ Error NoteRow::readFromFile(Deserializer& reader, int32_t* minY, InstrumentClip*
 			colourOffset = reader.readTagOrAttributeValueInt();
 		}
 
+		else if (!strcmp(tagName, "colourFine")) {
+			colourFine = static_cast<int8_t>(reader.readTagOrAttributeValueInt() & 7);
+		}
+
 		else if (deluge::modulation::midi_fx::loop_remix::readAttribute(tagName, reader, loopRemix)) {}
 
 		else if (!strcmp(tagName, "groove")) {
@@ -4047,6 +4261,23 @@ getOut: {}
 			goto doReadNoteData;
 		}
 
+		else if (!strcmp(tagName, "knobAutomation")) {
+			// MIDI Row Knobs. Whether this row really is a MIDI row isn't known yet (the drum is still an index);
+			// knob automation on any other kind of row is simply never played or saved.
+			ParamManagerForTimeline* manager = getOrCreateKnobParams();
+			char const* knobTag;
+			while (*(knobTag = reader.readNextTagOrAttributeName())) {
+				int32_t index = (knobTag[0] == 'k') ? atoi(&knobTag[1]) : -1;
+				if (manager && index >= 0 && index < MIDIDrum::kNumGoldKnobs) {
+					MIDIParam* midiParam = knobCollection(manager)->params.getOrCreateParamFromCC(index, 0);
+					if (midiParam) {
+						midiParam->param.readFromFile(reader, readAutomationUpToPos);
+					}
+				}
+				reader.exitTag();
+			}
+		}
+
 		else if (!strcmp(tagName, "expressionData")) {
 			paramManager.ensureExpressionParamSetExists();
 			ParamCollectionSummary* summary = paramManager.getExpressionParamSetSummary();
@@ -4086,6 +4317,9 @@ void NoteRow::writeToFile(Serializer& writer, int32_t drumIndex, InstrumentClip*
 
 	if (forKit) {
 		writer.writeAttribute("colourOffset", getColourOffset(clip));
+		if (colourFine != 0) {
+			writer.writeAttribute("colourFine", colourFine);
+		}
 	}
 
 	if (loopLengthIfIndependent) {
@@ -4175,6 +4409,32 @@ void NoteRow::writeToFile(Serializer& writer, int32_t drumIndex, InstrumentClip*
 		closedOurTagYet = closedOurTagYet || wroteAny;
 	}
 
+	// MIDI Row Knobs: <knobAutomation k3="0x..." k7="0x..."/> - one attribute per automated knob, by knob index.
+	if (drum && drum->type == DrumType::MIDI && hasKnobAutomation()) {
+		if (!closedOurTagYet) {
+			writer.writeOpeningTagEnd();
+			closedOurTagYet = true;
+		}
+		writer.writeOpeningTagBeginning("knobAutomation");
+		MIDIParamCollection* collection = knobCollection(knobParams);
+		for (int32_t i = 0; i < collection->params.getNumElements(); i++) {
+			MIDIParam* midiParam = collection->params.getElement(i);
+			if (!midiParam->param.isAutomated() || midiParam->cc < 0 || midiParam->cc >= MIDIDrum::kNumGoldKnobs) {
+				continue;
+			}
+			char name[8];
+			snprintf(name, sizeof(name), "k%d", (int)midiParam->cc);
+			writer.insertCommaIfNeeded();
+			writer.write("\n");
+			writer.printIndents();
+			writer.writeTagNameAndSeperator(name);
+			writer.write("\"");
+			midiParam->param.writeToFile(writer, true);
+			writer.write("\"");
+		}
+		writer.closeTag();
+	}
+
 	if (closedOurTagYet) {
 		writer.writeClosingTag("noteRow", true, true);
 	}
@@ -4182,6 +4442,13 @@ void NoteRow::writeToFile(Serializer& writer, int32_t drumIndex, InstrumentClip*
 	else {
 		writer.closeTag(true);
 	}
+}
+
+int32_t NoteRow::getColourPacked(InstrumentClip* clip) {
+	if (clip->output->type == OutputType::KIT) {
+		return colourOffset * 8 - colourFine * 3;
+	}
+	return 0;
 }
 
 int8_t NoteRow::getColourOffset(InstrumentClip* clip) {
@@ -4483,6 +4750,10 @@ void NoteRow::shiftHorizontally(int32_t amount, ModelStackWithNoteRow* modelStac
 		}
 	}
 
+	if (shiftAutomation && knobParamsInUse()) {
+		knobParams->shiftHorizontally(addKnobParams(modelStack), amount, effectiveLength);
+	}
+
 	// if shiftSequenceAndMPE is true, shift notes
 	if (shiftSequenceAndMPE) {
 		notes.shiftHorizontal(amount, effectiveLength);
@@ -4523,6 +4794,10 @@ void NoteRow::clear(Action* action, ModelStackWithNoteRow* modelStack, bool clea
 			summary++;
 			i++;
 		}
+	}
+
+	if (clearAutomation && knobParamsInUse()) {
+		knobParams->deleteAllAutomation(action, addKnobParams(modelStack));
 	}
 
 	// if clearSequenceAndMPE is true, clear notes
@@ -4650,6 +4925,11 @@ Error NoteRow::appendNoteRow(ModelStackWithNoteRow* thisModelStack, ModelStackWi
 		paramManager.appendParamManager(thisModelStack->addOtherTwoThingsAutomaticallyGivenNoteRow(),
 		                                otherModelStack->addOtherTwoThingsAutomaticallyGivenNoteRow(), offset,
 		                                reverseThisRepeatWithLength, pingpongingGenerally);
+	}
+	if (knobParamsInUse() && otherNoteRow->knobParamsInUse()) {
+		int32_t reverseThisRepeatWithLength = reversingNow ? otherNoteRowLength : 0;
+		knobParams->appendParamManager(addKnobParams(thisModelStack), otherNoteRow->addKnobParams(otherModelStack),
+		                               offset, reverseThisRepeatWithLength, pingpongingGenerally);
 	}
 
 	int32_t numToInsert = otherNoteRow->notes.getNumElements();
@@ -4834,6 +5114,9 @@ void NoteRow::trimParamManager(ModelStackWithNoteRow* modelStack) {
 	    modelStack->addOtherTwoThingsAutomaticallyGivenNoteRow();
 	int32_t effectiveLength = modelStackWithThreeMainThings->getLoopLength();
 	paramManager.trimToLength(effectiveLength, modelStackWithThreeMainThings, nullptr, false);
+	if (knobParamsInUse()) {
+		knobParams->trimToLength(effectiveLength, addKnobParams(modelStack), nullptr, false);
+	}
 }
 
 uint32_t NoteRow::getLivePos(ModelStackWithNoteRow const* modelStack) {

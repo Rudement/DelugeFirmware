@@ -3,6 +3,7 @@
 uint32_t getLFOInitialPhaseForNegativeExtreme(LFOType waveType) {
 	switch (waveType) {
 	case LFOType::SAW:
+	case LFOType::SAW_DOWN: // starts at the top and falls, the way SAW starts at the bottom and rises
 		return 2147483648u;
 
 	case LFOType::SINE:
@@ -29,7 +30,7 @@ uint32_t getLFOInitialPhaseForZero(LFOType waveType) {
 // has historically waveform-specific behaviour when synced.
 
 void LFO::setLocalInitialPhase(const LFOConfig& config) {
-	phase = getLFOInitialPhaseForNegativeExtreme(config.waveType);
+	phase = getLFOInitialPhaseForNegativeExtreme(config.waveType) + config.phaseOffset();
 	holdValue = 0;
 	speed = 0;
 	target = 0;
@@ -42,6 +43,7 @@ void LFO::setGlobalInitialPhase(const LFOConfig& config, bool reset_state) {
 	else {
 		phase = getLFOInitialPhaseForNegativeExtreme(config.waveType);
 	}
+	phase += config.phaseOffset();
 	// Clock resynchronization calls this repeatedly during playback. Only align
 	// the phase: random waveforms must retain their held value and filter state.
 	// Playback start explicitly resets state; construction also initializes it.

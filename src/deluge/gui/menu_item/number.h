@@ -19,6 +19,7 @@
 
 #include "value.h"
 #include <cstdint>
+#include <algorithm>
 
 namespace deluge::gui::menu_item {
 
@@ -41,6 +42,15 @@ class Number : public Value<int32_t> {
 public:
 	using Value::Value;
 	void drawHorizontalBar(int32_t y_top, int32_t margin_l, int32_t margin_r = -1, int32_t height = 8);
+	int32_t knobLayerValue() override {
+		const int64_t lo = getMinValue();
+		const int64_t hi = getMaxValue();
+		if (hi <= lo) {
+			return -1;
+		}
+		const int64_t v = std::clamp<int64_t>(getValue(), lo, hi);
+		return static_cast<int32_t>(((v - lo) * 127 + (hi - lo) / 2) / (hi - lo));
+	}
 
 protected:
 	[[nodiscard]] virtual int32_t getMaxValue() const = 0;

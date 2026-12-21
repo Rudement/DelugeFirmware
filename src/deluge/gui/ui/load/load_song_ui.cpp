@@ -35,6 +35,7 @@
 #include "model/instrument/midi_instrument.h"
 #include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
+#include "modulation/midi_fx/groove.h"
 #include "modulation/params/param_manager.h"
 #include "playback/mode/arrangement.h"
 #include "playback/mode/session.h"
@@ -255,8 +256,10 @@ void LoadSongUI::queueLoadNextSongIfAvailable(int8_t offset) {
 		// If another load is in progress, ignore this request
 		return;
 	}
-	if (fileIndexSelected == -1) {
-		// If no song is loaded/selected yet, we have nothing to do
+	if (fileIndexSelected == -1 && fileItemsOwner == this) {
+		// The song browser's own list with nothing selected: nothing to step from.
+		// (If another browser used the list since, e.g. Save under a new name, which leaves -1 behind, the next
+		// function reads the song folder again and finds the current song by name.)
 		return;
 	}
 	doQueueLoadNextSongIfAvailable(offset);
@@ -266,6 +269,35 @@ void LoadSongUI::queueLoadNextSongIfAvailable(int8_t offset) {
 void LoadSongUI::doQueueLoadNextSongIfAvailable(int8_t offset) {
 	outputTypeToLoad = OutputType::NONE;
 	currentDir.set(&currentSong->dirPath);
+
+	// Every browser shares one file list. If a preset, sample or save browser has used it since this song was
+	// loaded, the list and fileIndexSelected describe that browser's folder, and stepping on from them would load a
+	// preset (or anything else) as a song. Read the song's folder again and find the current song in it first.
+	if (fileItemsOwner != this) {
+		allowedFileExtensions = allowedFileExtensionsXML;
+		String searchFilename;
+		searchFilename.set(&currentSong->name);
+		if (searchFilename.isEmpty()) {
+			return; // a new song that was never saved: no place in the folder to step from (as stock)
+		}
+		Error error = Error::NONE;
+		if (!searchFilename.isEmpty() && !searchFilename.contains(".XML")) {
+			error = searchFilename.concatenate(".XML");
+		}
+		if (error == Error::NONE) {
+			error = readFileItemsFromFolderAndMemory(currentSong, OutputType::NONE, filePrefix, searchFilename.get(),
+			                                         nullptr, true, Availability::ANY, CATALOG_SEARCH_BOTH);
+		}
+		bool foundExact = false;
+		if (error == Error::NONE && !searchFilename.isEmpty()) {
+			fileIndexSelected = fileItems.search(searchFilename.get(), &foundExact);
+		}
+		if (error != Error::NONE || !foundExact) {
+			emptyFileItems(); // the next press reads the folder again
+			display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_ERROR_LOADING_SONG));
+			return;
+		}
+	}
 
 	int32_t currentFileIndexSelected = fileIndexSelected;
 
@@ -320,14 +352,21 @@ void LoadSongUI::performLoad() {
 		return;
 	}
 
+	// Open the file as a song before anything is torn down. A file that isn't a song (or can't be read) used to be
+	// ignored here: the UIs were nullified anyway, the closed file was "read", and the unit was left with no screen or
+	// pads while the old song played on.
+	Error error = StorageManager::openDelugeFile(currentFileItem, "song");
+	if (error != Error::NONE) {
+		display->displayError(error);
+		performingLoad = false;
+		return;
+	}
+
 	actionLogger.deleteAllLogs();
 
 	if (arrangement.hasPlaybackActive()) {
 		playbackHandler.switchToSession();
 	}
-	Error error;
-
-	error = StorageManager::openDelugeFile(currentFileItem, "song");
 
 	currentUIMode = UI_MODE_LOADING_SONG_ESSENTIAL_SAMPLES;
 	indicator_leds::setLedState(IndicatorLED::LOAD, false);
@@ -389,6 +428,12 @@ fail:
 		performingLoad = false;
 		return;
 	}
+
+	// Free the Groove library's user templates the old song no longer needs, before the new one reads
+	// its own in. Otherwise the library only ever grew, and once 32 were in it the next song's user
+	// grooves loaded as Off and were lost on its next save (fix #19, review 3.3). Not while reading:
+	// a clip being read is not in the song yet, so its groove would look unused.
+	deluge::modulation::midi_fx::groove::releaseUnusedUserTemplates();
 
 	preLoadedSong = new (songMemory) Song();
 	error = preLoadedSong->paramManager.setupUnpatched();
@@ -532,7 +577,8 @@ swapDone:
 
 	// Delete the old song
 	AudioEngine::logAction("deleting old song");
-	if (toDelete) {
+	// With Song change tails, the old song is still ringing out: the tail deletes it when it's done.
+	if (toDelete && !AudioEngine::songTailTakesOwnership(toDelete)) {
 		void* toDealloc = dynamic_cast<void*>(toDelete);
 		toDelete->~Song();
 		delugeDealloc(toDealloc);

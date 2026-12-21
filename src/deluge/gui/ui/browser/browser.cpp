@@ -47,6 +47,7 @@ String Browser::currentDir{};
 bool Browser::qwertyVisible;
 
 CStringArray Browser::fileItems{sizeof(FileItem)};
+Browser const* Browser::fileItemsOwner = nullptr;
 int32_t Browser::scrollPosVertical;
 int32_t Browser::fileIndexSelected;
 int32_t Browser::numCharsInPrefix;
@@ -127,6 +128,7 @@ void Browser::close() {
 void Browser::emptyFileItems() {
 
 	AudioEngine::logAction("emptyFileItems");
+	fileItemsOwner = nullptr;
 
 	for (int32_t i = 0; i < fileItems.getNumElements();) {
 		FileItem* item = (FileItem*)fileItems.getElementAddress(i);
@@ -282,6 +284,7 @@ Error Browser::readFileItemsForFolder(char const* filePrefixHere, bool allowFold
 	catalogSearchDirection = newCatalogSearchDirection;
 	maxNumFileItemsNow = newMaxNumFileItems;
 	filenameToStartSearchAt = filenameToStartAt;
+	fileItemsOwner = this;
 
 	while (true) {
 		AudioEngine::logAction("while loop");

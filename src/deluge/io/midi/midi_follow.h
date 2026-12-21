@@ -39,6 +39,9 @@ namespace params = deluge::modulation::params;
 
 class MidiFollow final {
 public:
+	/// The clip MIDI Follow controls right now (held / grid-locked / current clip, else the current output's
+	/// active clip). Also used by the E16 Elixir scene so its knobs follow the same clip.
+	Clip* clipForControl() { return getSelectedOrActiveClip(); }
 	MidiFollow();
 	void factoryReset(bool showPopup = true);
 	/// @return true if the file was actually written to the card.
@@ -105,6 +108,11 @@ public:
 	/// session_view.cpp can also pin the grid's selection pulse onto whatever is locked.
 	Clip* gridSelectedClip = nullptr;
 
+	/// gridSelectedClip, but only if it is still a Clip of the current Song (null otherwise, and the lock is
+	/// dropped). Anything that is going to dereference the locked clip -- the grid's pulse timer and the pad
+	/// release handler included -- must read it through here, never the raw member (fix #7, review 6.1).
+	Clip* getValidatedGridSelectedClip();
+
 	// public so it can be called from View::sendMidiFollowFeedback
 	bool isFeedbackEnabled();
 	void sendCCWithoutModelStackForMidiFollowFeedback(bool isAutomation = false);
@@ -127,7 +135,8 @@ private:
 	                                                   bool shouldRecordNotesNowNow, ModelStack* modelStack);
 	void noteMessageReceivedForSpecificTrack(MIDICable& cable, bool on, int32_t channel, int32_t note, int32_t velocity,
 	                                         bool* doingMidiThru, bool shouldRecordNotesNowNow, ModelStack* modelStack,
-	                                         Output* specific_track, int32_t specific_track_index);
+	                                         Output* specific_track, int32_t specific_track_index,
+	                                         Output* selected_track);
 	// cc received
 	Output* midiCCReceivedForSelectedOrActiveClip(MIDICable& cable, uint8_t channel, uint8_t ccNumber, uint8_t ccValue,
 	                                              bool* doingMidiThru, ModelStack* modelStack);
@@ -152,7 +161,6 @@ private:
 	Clip* getSelectedOrActiveClip();
 	Clip* getSelectedClip();
 	Clip* getGridSelectedClip();
-	Clip* getValidatedGridSelectedClip();
 	Clip* getActiveClip(ModelStack* modelStack);
 	[[nodiscard]] const size_t getTrackCount() const;
 	Output* getTrackFromIndex(uint32_t trackIndex, uint32_t maxTrack);
@@ -208,6 +216,7 @@ private:
 
 	// CC Mappings
 	void readDefaultMappingsFromFile(Deserializer& reader);
+	void dropMappingFromFile(int32_t soundParamId, int32_t globalParamId, int32_t cc);
 
 	// Settings
 	void readDefaultSettingsFromFile(Deserializer& reader);

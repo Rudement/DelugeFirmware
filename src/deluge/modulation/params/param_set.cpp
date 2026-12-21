@@ -549,8 +549,15 @@ void PatchedParamSet::notifyParamModifiedInSomeWay(ModelStackWithAutoParam const
 	}
 }
 
+// An Elixir row keeps Decay in pulse width's slot over the whole param range (file format 2), as Tone does,
+// so it takes the ordinary full-range knob mapping, not pulse width's upper-half one.
+static bool isElixirDecay(ModelStackWithAutoParam* modelStack) {
+	return modelStack->paramId == params::LOCAL_OSC_A_PHASE_WIDTH && modelStack->modControllable != nullptr
+	       && static_cast<Sound*>(modelStack->modControllable)->isElixir();
+}
+
 int32_t PatchedParamSet::paramValueToKnobPos(int32_t paramValue, ModelStackWithAutoParam* modelStack) {
-	if (modelStack
+	if (modelStack && !isElixirDecay(modelStack)
 	    && (modelStack->paramId == params::LOCAL_OSC_A_PHASE_WIDTH
 	        || modelStack->paramId == params::LOCAL_OSC_B_PHASE_WIDTH)) {
 		return (paramValue >> 24) - 64;
@@ -561,7 +568,7 @@ int32_t PatchedParamSet::paramValueToKnobPos(int32_t paramValue, ModelStackWithA
 }
 
 int32_t PatchedParamSet::knobPosToParamValue(int32_t knobPos, ModelStackWithAutoParam* modelStack) {
-	if (modelStack
+	if (modelStack && !isElixirDecay(modelStack)
 	    && (modelStack->paramId == params::LOCAL_OSC_A_PHASE_WIDTH
 	        || modelStack->paramId == params::LOCAL_OSC_B_PHASE_WIDTH)) {
 		int32_t paramValue = 2147483647;

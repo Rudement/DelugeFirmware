@@ -66,7 +66,8 @@ public:
 		// replace the engine with a sample. The FileSelector next to this one
 		// already checks oscType; this item never has, which is why it shows for
 		// every subtractive osc type including DX7. Narrowed only for PLAITS.
-		return sound->sources[source_id_].oscType != OscType::PLAITS;
+		return sound->sources[source_id_].oscType != OscType::PLAITS
+		       && sound->sources[source_id_].oscType != OscType::ELIXIR;
 	}
 
 	MenuPermission checkPermissionToBeginSession(ModControllableAudio* modControllable, int32_t,

@@ -137,6 +137,18 @@ public:
 	bool midiCCReceived(MIDICable& cable, uint8_t channel, uint8_t ccNumber, uint8_t value);
 	bool pitchBendReceived(MIDICable& cable, uint8_t channel, uint8_t data1, uint8_t data2);
 	void selectEncoderAction(int8_t offset) override;
+	/// Knob Layer: a relative turn (ccValue, + up / - down) on knob index 0-15 turns the open menu's index-th setting.
+	void knobLayerCC(int32_t index, int32_t ccValue, int32_t position = -1);
+	/// Knob Layer feedback: the open menu's index-th setting as 0-127, or -1 if there is none.
+	int32_t knobLayerValue(int32_t index);
+	/// Knob Layer names: the open menu's index-th setting, or nullptr.
+	MenuItem* knobLayerTarget(int32_t index);
+	/// Knob Layer on the LFO and envelope menus the 16 knobs reach two LFOs, or two envelopes, at once. Gives the
+	/// LFO / envelope (1-4) knob index belongs to there, or 0 anywhere else.
+	int32_t knobLayerRow(int32_t index);
+	/// Knob Layer names: a title for the controller when the menu's own title doesn't fit what the knobs do
+	/// (the LFO / envelope grids), else nullptr.
+	const char* knobLayerTitle();
 	bool canSeeViewUnderneath() override { return true; }
 	bool setup(Clip* clip = nullptr, const MenuItem* item = nullptr, int32_t sourceIndex = 0);
 	void enterOrUpdateSoundEditor(bool on);
@@ -192,6 +204,8 @@ public:
 	getCurrentHorizontalMenusChain(bool checkNavigationDepth = true);
 
 private:
+	/// The select encoder's work. `direct`, when given, is edited in place of the current menu item.
+	void doSelectEncoderAction(int32_t offset, MenuItem* direct);
 	/// Setup shortcut blinking by finding the given menu item in the provided item map
 	void setupShortcutsBlinkFromTable(MenuItem const* currentItem,
 	                                  MenuItem const* const items[kDisplayWidth][kDisplayHeight]);

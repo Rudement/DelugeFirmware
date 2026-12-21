@@ -241,14 +241,8 @@ enum UnpatchedShared : ParamType {
 	UNPATCHED_GRISTLE_VARIATION,
 	UNPATCHED_GRISTLE_SYNC,
 	UNPATCHED_GRISTLE_BLEND,
-	/// How much of this track is sent to CV socket 1 / 2 as audio. Shared rather than
-	/// Sound- or Global-only so that synth, kit and audio tracks all carry it. On a kit
-	/// the value that gets read is the kit-wide one -- each Drum has its own copy of
-	/// every shared param, but the capture can only isolate a whole track, so the
-	/// per-Drum copies are hidden rather than honoured.
-	///
-	/// Deliberately placed outside UNPATCHED_FIRST_ARP_PARAM..UNPATCHED_LAST_ARP_PARAM,
-	/// which automation_view treats as a contiguous range of arpeggiator params.
+	/// Reserved: these were the AUX Sends' per-track send levels. AUX Sends has been removed and nothing reads
+	/// or writes them; the ids stay so that every param after them keeps its number.
 	UNPATCHED_CV1_SEND,
 	UNPATCHED_CV2_SEND,
 	// Arp
@@ -273,13 +267,6 @@ enum UnpatchedShared : ParamType {
 	UNPATCHED_NUM_SHARED = UNPATCHED_LAST_ARP_PARAM,
 };
 
-/// CV sends are attenuation only -- there is no headroom guard in the accumulate, and the
-/// per-socket master level already provides boost. The bottom of the range is silence.
-constexpr int32_t kCvSendOff = -2147483648;
-/// Full. What a pre-sends song's CV1/CV2 routing bit is converted into on load, since those
-/// bits meant "on, at full". See Clip::cvRoutingLegacyBits.
-constexpr int32_t kCvSendFull = 2147483647;
-
 /// Unpatched params which are only used for Sounds
 enum UnpatchedSound : ParamType {
 	UNPATCHED_PORTAMENTO = UNPATCHED_NUM_SHARED,
@@ -298,10 +285,19 @@ enum UnpatchedSound : ParamType {
 	UNPATCHED_SOUND_CLOUDS_SPREAD,
 	UNPATCHED_SOUND_CLOUDS_FEEDBACK,
 	UNPATCHED_SOUND_CLOUDS_REVERB,
+	// Elixir Drums' gold knobs: the voice's attack, filter, drive and first LFO's rate / amount, on
+	// the LXR's 0..127 (the Elixir menu shows and sets the same values). Appended here for the same
+	// reason as Wisps'.
+	UNPATCHED_SOUND_ELIXIR_ATTACK,
+	UNPATCHED_SOUND_ELIXIR_CUTOFF,
+	UNPATCHED_SOUND_ELIXIR_RESONANCE,
+	UNPATCHED_SOUND_ELIXIR_DRIVE,
+	UNPATCHED_SOUND_ELIXIR_LFO_RATE,
+	UNPATCHED_SOUND_ELIXIR_LFO_AMOUNT,
 	UNPATCHED_SOUND_MAX_NUM,
 };
-// kit.cpp and sound_instrument.cpp test the interpolation summary's first two words only.
-static_assert(UNPATCHED_SOUND_MAX_NUM <= 64, "Sound unpatched params now need a third summary word");
+static_assert(UNPATCHED_SOUND_MAX_NUM <= 32 * kMaxNumUnsignedIntegerstoRepAllParams,
+              "Sound unpatched params need more ParamCollectionSummary words");
 
 /// Just for GlobalEffectables
 enum UnpatchedGlobal : ParamType {
@@ -336,19 +332,12 @@ enum UnpatchedGlobal : ParamType {
 	UNPATCHED_CLOUDS_SPREAD,
 	UNPATCHED_CLOUDS_FEEDBACK,
 	UNPATCHED_CLOUDS_REVERB,
-	/// AUX MASTER: the output level of each CV socket. Global-only rather than shared, because
-	/// a socket level is a property of the song's output stage -- a Sound has no business
-	/// carrying one. Appended at the end of the range deliberately: file serialization is by
-	/// name, so nothing that already exists shifts.
-	///
-	/// These are params rather than flash bytes, and that is the whole point: only a param
-	/// can be put on a gold knob, learned to a MIDI CC, or automated. The cost is that the
-	/// socket level now saves with the song rather than the machine -- taken knowingly, since
-	/// per-song recall is worth more here than one machine-wide default.
+	/// Reserved: these were the AUX Sends' socket levels. AUX Sends has been removed and nothing reads or
+	/// writes them; the ids stay so that MORPH and MORPH SLOT keep their numbers.
 	UNPATCHED_CV1_MASTER,
 	UNPATCHED_CV2_MASTER,
 	/// MORPH: the A/B position of the song-wide snapshot morph. A param rather than a flash
-	/// byte for the same reason the AUX MASTERs are -- only a param can go on a gold knob, be
+	/// byte because only a param can go on a gold knob, be
 	/// learned to a CC or a pedal, and be automated on the timeline. Appended at the end of
 	/// the range, as everything here must be: these IDs index automation and MIDI follow.
 	UNPATCHED_MORPH,
@@ -372,11 +361,6 @@ inline constexpr CloudsParamIds kCloudsSoundParamIds{
     UNPATCHED_SOUND_CLOUDS_POSITION, UNPATCHED_SOUND_CLOUDS_SIZE,    UNPATCHED_SOUND_CLOUDS_PITCH,
     UNPATCHED_SOUND_CLOUDS_DENSITY,  UNPATCHED_SOUND_CLOUDS_TEXTURE, UNPATCHED_SOUND_CLOUDS_BLEND,
     UNPATCHED_SOUND_CLOUDS_SPREAD,   UNPATCHED_SOUND_CLOUDS_FEEDBACK, UNPATCHED_SOUND_CLOUDS_REVERB};
-
-/// AUX MASTER default: reproduces the previous fixed output level (x64), displayed as 40 of
-/// 50. 0.8 of the way up param space, since 40/50 of a 1.2 dB-per-step taper whose top is
-/// x256 lands exactly on x64.
-constexpr int32_t kCvMasterDefault = 1288490189;
 
 /// Morph sits hard at snapshot A until moved. Centre would mean a freshly captured pair
 /// applied itself half-way the instant the second snapshot landed.
@@ -410,9 +394,20 @@ constexpr ParamType kUnpatchedAndPatchedMaximum = kMaxNumUnpatchedParams + UNPAT
 
 static_assert(kMaxNumUnpatchedParams < STATIC_START, "Error: Too many UNPATCHED parameters, (collision with STATIC)");
 
+// Every ParamSet sizes its bitmasks as (numParams - 1) >> 5 words, and the summaries sit back to back in
+// ParamManager, so a param set bigger than the summary overwrites the next summary's pointer.
+static_assert(kMaxNumUnpatchedParams <= 32 * kMaxNumUnsignedIntegerstoRepAllParams,
+              "Unpatched params need more ParamCollectionSummary words (kMaxNumUnsignedIntegerstoRepAllParams)");
+static_assert(kNumParams <= 32 * kMaxNumUnsignedIntegerstoRepAllParams,
+              "Patched params need more ParamCollectionSummary words (kMaxNumUnsignedIntegerstoRepAllParams)");
+
 bool isParamBipolar(Kind kind, int32_t paramID);
 bool isParamPan(Kind kind, int32_t paramID);
 bool isParamPitch(Kind kind, int32_t paramID);
+/// Elixir Drums' gold-knob params: shown as the LXR's 0..127, the Elixir menu's numbers.
+bool isParamElixirKnob(Kind kind, int32_t paramID);
+/// Elixir's Decay / Tone (OSC 1 pulse width / wave index on an Elixir sound): also read 0..127.
+bool isParamElixirMacro(Kind kind, int32_t paramID, ModControllableAudio* modControllable);
 bool isParamPitchBend(Kind kind, int32_t paramID);
 bool isParamArpRhythm(Kind kind, int32_t paramID);
 bool isParamStutter(Kind kind, int32_t paramID);
@@ -511,7 +506,7 @@ const uint32_t unpatchedNonGlobalParamShortcuts[kDisplayWidth][kDisplayHeight] =
     {kNoParamID          , kNoParamID, kNoParamID        , UNPATCHED_HIGH_MID     , UNPATCHED_SIDECHAIN_SHAPE , UNPATCHED_LOW_MID              , UNPATCHED_BASS       , UNPATCHED_BASS_FREQ},
     {kNoParamID          , kNoParamID, UNPATCHED_ARP_GATE, UNPATCHED_HIGH_MID_FREQ, kNoParamID                , UNPATCHED_LOW_MID_FREQ         , UNPATCHED_TREBLE     , UNPATCHED_TREBLE_FREQ},
     {kNoParamID          , kNoParamID, kNoParamID        , kNoParamID, UNPATCHED_MOD_FX_OFFSET   , UNPATCHED_MOD_FX_FEEDBACK      , kNoParamID           , kNoParamID},
-    {UNPATCHED_CV1_SEND  , UNPATCHED_CV2_SEND, kNoParamID        , kNoParamID, kNoParamID                , kNoParamID                     , kNoParamID           , kNoParamID},
+    {kNoParamID          , kNoParamID        , kNoParamID        , kNoParamID, kNoParamID                , kNoParamID                     , kNoParamID           , kNoParamID},
     {kNoParamID            , kNoParamID               , kNoParamID             , kNoParamID            , kNoParamID            , UNPATCHED_GRISTLE_ON  , UNPATCHED_GRISTLE_DEPTH, UNPATCHED_GRISTLE_DIRT},
     {UNPATCHED_GRISTLE_RATE, UNPATCHED_SPREAD_VELOCITY, UNPATCHED_GRISTLE_SHAPE, UNPATCHED_GRISTLE_BIAS, UNPATCHED_GRISTLE_MODE, UNPATCHED_GRISTLE_FREQ, UNPATCHED_GRISTLE_RES  , UNPATCHED_GRISTLE_LEVEL}
 };
@@ -534,8 +529,8 @@ const uint32_t unpatchedGlobalParamShortcuts[kDisplayWidth][kDisplayHeight] = {
     {kNoParamID          , kNoParamID            , UNPATCHED_SIDECHAIN_VOLUME, UNPATCHED_HIGH_MID          , UNPATCHED_SIDECHAIN_SHAPE , UNPATCHED_LOW_MID			   	, UNPATCHED_BASS        , UNPATCHED_BASS_FREQ},
     {UNPATCHED_ARP_RATE  , kNoParamID            , UNPATCHED_ARP_GATE        , UNPATCHED_HIGH_MID_FREQ     , kNoParamID				   , UNPATCHED_LOW_MID_FREQ	   	 	, UNPATCHED_TREBLE      , UNPATCHED_TREBLE_FREQ},
     {kNoParamID          , kNoParamID            , kNoParamID                , kNoParamID                  , UNPATCHED_MOD_FX_OFFSET   , UNPATCHED_MOD_FX_FEEDBACK		, UNPATCHED_MOD_FX_DEPTH, UNPATCHED_MOD_FX_RATE},
-    {kNoParamID          , kNoParamID            , kNoParamID                , UNPATCHED_REVERB_SEND_AMOUNT, kNoParamID				   , kNoParamID			   		 	, UNPATCHED_CV1_MASTER  , UNPATCHED_CV1_SEND},
-    {UNPATCHED_DELAY_RATE  , UNPATCHED_CV2_MASTER   , UNPATCHED_CV2_SEND     , UNPATCHED_DELAY_AMOUNT, kNoParamID            , UNPATCHED_GRISTLE_ON  , UNPATCHED_GRISTLE_DEPTH, UNPATCHED_GRISTLE_DIRT},
+    {kNoParamID          , kNoParamID            , kNoParamID                , UNPATCHED_REVERB_SEND_AMOUNT, kNoParamID				   , kNoParamID			   		 	, kNoParamID            , kNoParamID},
+    {UNPATCHED_DELAY_RATE  , kNoParamID             , kNoParamID             , UNPATCHED_DELAY_AMOUNT, kNoParamID            , UNPATCHED_GRISTLE_ON  , UNPATCHED_GRISTLE_DEPTH, UNPATCHED_GRISTLE_DIRT},
     {UNPATCHED_GRISTLE_RATE, kNoParamID               , UNPATCHED_GRISTLE_SHAPE, UNPATCHED_GRISTLE_BIAS, UNPATCHED_GRISTLE_MODE, UNPATCHED_GRISTLE_FREQ, UNPATCHED_GRISTLE_RES  , UNPATCHED_GRISTLE_LEVEL}};
 // clang-format on
 

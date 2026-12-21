@@ -26,3 +26,14 @@ ClockSchedulingResult computeExternalClockSchedule(int64_t lastTickDone, int64_t
                                                    uint32_t internalTicksPer, uint32_t outTicksPer,
                                                    uint32_t inputTicksPer, uint32_t internalTicksPerInput,
                                                    uint32_t timePerInputTickMovingAverage, uint32_t inputTickTime);
+
+/// Rudement: the same decision, but with each output tick moved by offsetSamples (negative = earlier, positive =
+/// later) against the time the incoming clock puts it at. Output ticks are timed from the incoming clock's measured
+/// tempo, so an earlier tick is sent ahead of the input tick it belongs to. now is AudioEngine::audioSampleTimer.
+/// With offsetSamples 0, or before the incoming tempo is known, this is exactly computeExternalClockSchedule().
+ClockSchedulingResult computeExternalClockScheduleWithOffset(int64_t lastTickDone, int64_t lastInputTickReceived,
+                                                             uint32_t internalTicksPer, uint32_t outTicksPer,
+                                                             uint32_t inputTicksPer, uint32_t internalTicksPerInput,
+                                                             uint32_t timePerInputTickMovingAverage,
+                                                             uint32_t inputTickTime, int32_t offsetSamples,
+                                                             uint32_t now);

@@ -1,0 +1,4 @@
+#ifndef MIDIVOICECONTROL_H_
+#define MIDIVOICECONTROL_H_
+
+#endif

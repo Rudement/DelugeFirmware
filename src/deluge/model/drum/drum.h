@@ -102,9 +102,8 @@ public:
 	/// Transport stop and clip stop reach this through InstrumentClip::expectNoFurtherTicks.
 	void flushMidiFx();
 
-	/// Sends the note-offs a MIDI FX flush produced. Nothing to do for a SoundDrum, whose voices
-	/// the stop path has already cut; NonAudioDrum overrides it, because a MIDI or gate drum sends
-	/// somewhere this firmware cannot reach back into.
+	/// Sends the note-offs a MIDI FX flush produced. NonAudioDrum and SoundDrum override it: the stop
+	/// path does not cut a Gate Time note held past its end, a Delay repeat or a Retrig hit (review 2.1).
 	virtual void dispatchMidiFxFlushNoteOffs(ArpReturnInstruction& instruction) {}
 
 	void writeDrumTagsToFile(Serializer& writer);      ///< Attributes - opening tag still open.

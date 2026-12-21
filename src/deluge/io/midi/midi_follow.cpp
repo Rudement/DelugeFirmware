@@ -340,10 +340,9 @@ void MidiFollow::initDefaultMappings() {
 	// keyboard really does send, 96-101 carry the data-entry and NRPN/RPN traffic MPE relies on,
 	// and 120-127 are channel mode messages that midi_engine.cpp never routes to a param at all
 	// (it gates on `data1 < 120`).
-	// 89 and 90 are the only two numbers left in the effects block (91-95 are already spoken for
-	// by reverb, mod-fx and the rest of the Gristleizer), which is where a bypass belongs.
-	ccToSoundParam[89] = params::UNPATCHED_START + params::UNPATCHED_GRISTLE_ON;
-	soundParamToCC[params::UNPATCHED_START + params::UNPATCHED_GRISTLE_ON] = 89;
+	// Gristle On has NO default CC (fix #22). It used to be 89, but on a per-track follow channel
+	// upstream reads 89 as "toggle clip mute" (MIDI_CC_MUTE, midiCCReceivedForSpecificTrack) before
+	// any param lookup, so a Gristle On knob there muted and unmuted the clip. It can still be learned.
 	ccToSoundParam[114] = params::UNPATCHED_START + params::UNPATCHED_GRISTLE_RATE;
 	soundParamToCC[params::UNPATCHED_START + params::UNPATCHED_GRISTLE_RATE] = 114;
 	ccToSoundParam[115] = params::UNPATCHED_START + params::UNPATCHED_GRISTLE_DEPTH;
@@ -362,12 +361,11 @@ void MidiFollow::initDefaultMappings() {
 	soundParamToCC[params::UNPATCHED_START + params::UNPATCHED_GRISTLE_LEVEL] = 94;
 	ccToSoundParam[95] = params::UNPATCHED_START + params::UNPATCHED_GRISTLE_DIRT;
 	soundParamToCC[params::UNPATCHED_START + params::UNPATCHED_GRISTLE_DIRT] = 95;
-	// The Slicer. Four numbers nobody else had claimed: 9 and 90 are undefined in the MIDI
-	// spec, 2 and 8 are defined but never used by this firmware. Chosen over the 96-101 block
-	// on purpose — that is data entry and NRPN, and a controller sweeping one of those can make
-	// a receiver do something it was not asked to.
-	ccToSoundParam[90] = params::UNPATCHED_START + params::UNPATCHED_GRISTLE_PATTERN;
-	soundParamToCC[params::UNPATCHED_START + params::UNPATCHED_GRISTLE_PATTERN] = 90;
+	// The Slicer. 9 is undefined in the MIDI spec, 2 and 8 are defined but never used by this
+	// firmware. Chosen over the 96-101 block on purpose — that is data entry and NRPN, and a
+	// controller sweeping one of those can make a receiver do something it was not asked to.
+	// Pattern has NO default CC (fix #22): it used to be 90, which upstream reads as "solo" on a
+	// per-track follow channel (MIDI_CC_SOLO), the same clash as Gristle On on 89. It can be learned.
 	ccToSoundParam[9] = params::UNPATCHED_START + params::UNPATCHED_GRISTLE_VARIATION;
 	soundParamToCC[params::UNPATCHED_START + params::UNPATCHED_GRISTLE_VARIATION] = 9;
 	ccToSoundParam[8] = params::UNPATCHED_START + params::UNPATCHED_GRISTLE_SYNC;
@@ -463,11 +461,11 @@ void MidiFollow::initDefaultMappings() {
 	globalParamToCC[params::UNPATCHED_TREBLE] = 87;
 	ccToGlobalParam[88] = params::UNPATCHED_LOW_MID;
 	globalParamToCC[params::UNPATCHED_LOW_MID] = 88;
-	// Morph. CC 102 is undefined in the MIDI spec and free in this map (on a synth it is Env3 attack,
-	// which song context never reaches). It used to be 90, but the Gristleator Slicer's Pattern below
-	// also takes 90 in this map and was overwriting it, so Morph had no working default CC.
-	ccToGlobalParam[102] = params::UNPATCHED_MORPH;
-	globalParamToCC[params::UNPATCHED_MORPH] = 102;
+	// Morph: CC 4 (fix #22). CC 4 (foot controller) is free in both maps, so it never takes a CC away
+	// from anything stock does. It was 102, but 102 is upstream's Env 3 attack, and in the song-level
+	// views the Morph route below took it over. Before that it was 90 (Gristleator Pattern clash).
+	ccToGlobalParam[4] = params::UNPATCHED_MORPH;
+	globalParamToCC[params::UNPATCHED_MORPH] = 4;
 	// See the comment on the sound-param side above for why these are 33/34/35 and not 89/111/112.
 	ccToGlobalParam[33] = params::UNPATCHED_LOW_MID_FREQ;
 	globalParamToCC[params::UNPATCHED_LOW_MID_FREQ] = 33;
@@ -477,8 +475,7 @@ void MidiFollow::initDefaultMappings() {
 	globalParamToCC[params::UNPATCHED_HIGH_MID_FREQ] = 35;
 
 	// See the comment on the sound-param side above for why these numbers.
-	ccToGlobalParam[89] = params::UNPATCHED_GRISTLE_ON;
-	globalParamToCC[params::UNPATCHED_GRISTLE_ON] = 89;
+	// Gristle On: no default CC (fix #22, see the sound map).
 	ccToGlobalParam[114] = params::UNPATCHED_GRISTLE_RATE;
 	globalParamToCC[params::UNPATCHED_GRISTLE_RATE] = 114;
 	ccToGlobalParam[115] = params::UNPATCHED_GRISTLE_DEPTH;
@@ -499,8 +496,7 @@ void MidiFollow::initDefaultMappings() {
 	globalParamToCC[params::UNPATCHED_GRISTLE_DIRT] = 95;
 	// The Slicer, same four numbers as the sound map above so one controller template drives
 	// both a synth track and the song FX.
-	ccToGlobalParam[90] = params::UNPATCHED_GRISTLE_PATTERN;
-	globalParamToCC[params::UNPATCHED_GRISTLE_PATTERN] = 90;
+	// Pattern: no default CC (fix #22, see the sound map).
 	ccToGlobalParam[9] = params::UNPATCHED_GRISTLE_VARIATION;
 	globalParamToCC[params::UNPATCHED_GRISTLE_VARIATION] = 9;
 	ccToGlobalParam[8] = params::UNPATCHED_GRISTLE_SYNC;
@@ -749,6 +745,54 @@ Output* MidiFollow::getTrackFromIndex(uint32_t track_index, uint32_t maxTrack) {
 	return nullptr;
 }
 
+namespace {
+/// Fix #30: a Rudement effect that is switched Off in Community Features > Rudement upgrades takes
+/// nothing from MIDI Follow, so its CCs (default or learned) do what they do in stock: nothing.
+/// Sear, the 4-band EQ's two mid bands and the Gristleizer (Slicer included) are the effects whose
+/// params have CCs. The params keep their values; only MIDI Follow stops reaching them.
+/// `unpatchedId` is an unpatched param id without UNPATCHED_START: the shared ids are the same
+/// number in the sound and global sets.
+bool unpatchedParamSwitchedOff(int32_t unpatchedId) {
+	if (unpatchedId == params::UNPATCHED_SEAR_TONE) {
+		return !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnableSear);
+	}
+	if (unpatchedId >= params::UNPATCHED_LOW_MID && unpatchedId <= params::UNPATCHED_HIGH_MID_FREQ) {
+		return !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::FourBandEq);
+	}
+	if (unpatchedId >= params::UNPATCHED_GRISTLE_ON && unpatchedId <= params::UNPATCHED_GRISTLE_BLEND) {
+		return !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnableGristleizer);
+	}
+	return false;
+}
+
+/// A sound-map id: patched below UNPATCHED_START, unpatched (offset by UNPATCHED_START) above.
+bool soundParamSwitchedOff(int32_t soundParamId) {
+	if (soundParamId == PARAM_ID_NONE) {
+		return false;
+	}
+	if (soundParamId < params::UNPATCHED_START) {
+		return soundParamId == params::LOCAL_SEAR && !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnableSear);
+	}
+	return unpatchedParamSwitchedOff(soundParamId - params::UNPATCHED_START);
+}
+
+bool globalParamSwitchedOff(int32_t globalParamId) {
+	return globalParamId != PARAM_ID_NONE && unpatchedParamSwitchedOff(globalParamId);
+}
+
+/// Whether the param a CC would reach in this clip belongs to a switched-Off effect. Audio clips and
+/// kits with Affect Entire on use the global map, everything else the sound map - the same split
+/// getModelStackWithParamForClip makes.
+bool ccParamSwitchedOff(Clip* clip, int32_t soundParamId, int32_t globalParamId) {
+	if (!clip) {
+		return false;
+	}
+	bool global = clip->output->type == OutputType::AUDIO
+	              || (clip->output->type == OutputType::KIT && ((InstrumentClip*)clip)->affectEntire);
+	return global ? globalParamSwitchedOff(globalParamId) : soundParamSwitchedOff(soundParamId);
+}
+} // namespace
+
 /// based on the current context, as determined by clip returned from the getSelectedClip function
 /// obtain the modelStackWithParam for that context and return it so it can be used by midi follow
 ModelStackWithAutoParam*
@@ -934,6 +978,12 @@ void MidiFollow::displayParamControlError(int32_t soundParamId, int32_t globalPa
 /// for the current midi follow controllable context
 /// if no cc is found, then MIDI_CC_NONE (255) is returned
 int32_t MidiFollow::getCCFromParam(params::Kind paramKind, int32_t paramID) {
+	// a switched-Off Rudement effect has no CC as far as feedback goes (fix #30)
+	if ((paramKind == params::Kind::PATCHED && soundParamSwitchedOff(paramID))
+	    || ((paramKind == params::Kind::UNPATCHED_SOUND || paramKind == params::Kind::UNPATCHED_GLOBAL)
+	        && unpatchedParamSwitchedOff(paramID))) {
+		return MIDI_CC_NONE;
+	}
 	// audio clip or kit with affect entire enabled
 	if (isGlobalEffectableContext()) {
 		if (paramKind == params::Kind::UNPATCHED_GLOBAL) {
@@ -977,11 +1027,22 @@ bool MidiFollow::isGlobalEffectableContext() {
 /// used to store the clip's for each note received so that note off's can be sent to the right clip
 PLACE_SDRAM_DATA Clip* clipForLastNoteReceived[kMaxMIDIValue + 1] = {0};
 
+/// The same for the per-track channels (Track 1-16): the clip each held note went to, per track channel. A track
+/// channel is tied to a column POSITION, and a column can move while a key is down (grid column reorder, a track
+/// deleted or losing its last clip), so a note-off sent by position can land on another track and leave the first
+/// one stuck (review 6.2). Cleared and pruned exactly like clipForLastNoteReceived. 16 x 128 pointers = 8 KB.
+PLACE_SDRAM_BSS Clip* trackClipForLastNoteReceived[kNumMIDIFollowChannelTrackTypes][kMaxMIDIValue + 1];
+
 /// initializes the clipForLastNoteReceived array
 /// called when swapping songs to make sure that you aren't using clips from the old song
 void MidiFollow::clearStoredClips() {
 	for (int32_t i = 0; i <= 127; i++) {
 		clipForLastNoteReceived[i] = nullptr;
+	}
+	for (auto& perTrack : trackClipForLastNoteReceived) {
+		for (Clip*& stored : perTrack) {
+			stored = nullptr;
+		}
 	}
 	gridSelectedClip = nullptr;
 }
@@ -993,6 +1054,13 @@ void MidiFollow::removeClip(Clip* clip) {
 	for (int32_t i = 0; i <= 127; i++) {
 		if (clipForLastNoteReceived[i] == clip) {
 			clipForLastNoteReceived[i] = nullptr;
+		}
+	}
+	for (auto& perTrack : trackClipForLastNoteReceived) {
+		for (Clip*& stored : perTrack) {
+			if (stored == clip) {
+				stored = nullptr;
+			}
 		}
 	}
 	if (gridSelectedClip == clip) {
@@ -1014,21 +1082,13 @@ void MidiFollow::noteMessageReceived(MIDICable& cable, bool on, int32_t channel,
 	// get number of tracks
 	auto track_count = getTrackCount();
 
-	if (track_count != 0) {
-		// iterate through all the instruments
-		for (int32_t track_index = 0; track_index < track_count; ++track_index) {
-			// ignore track outputs > maximum number of midi follow track channels we have
-			if (track_index >= kNumMIDIFollowChannelTrackTypes) {
-				break;
-			}
-			Output* track = getTrackFromIndex(track_index, track_count);
-			// if track is not null and we did not already send message to this track above
-			if (track != nullptr && track != selected_track) {
-				// next try to process note received through track midi follow channels (Track1-16)
-				noteMessageReceivedForSpecificTrack(cable, on, channel, note, velocity, doingMidiThru,
-				                                    shouldRecordNotesNowNow, modelStack, track, track_index);
-			}
-		}
+	// Every track channel is looked at, not only those with a column right now: a note-off has to reach the clip its
+	// note-on went to even if that column has since moved or gone (review 6.2).
+	for (int32_t track_index = 0; track_index < kNumMIDIFollowChannelTrackTypes; ++track_index) {
+		Output* track = (track_index < track_count) ? getTrackFromIndex(track_index, track_count) : nullptr;
+		// next try to process note received through track midi follow channels (Track1-16)
+		noteMessageReceivedForSpecificTrack(cable, on, channel, note, velocity, doingMidiThru, shouldRecordNotesNowNow,
+		                                    modelStack, track, track_index, selected_track);
 	}
 }
 
@@ -1073,22 +1133,58 @@ Output* MidiFollow::noteMessageReceivedForSelectedOrActiveClip(MIDICable& cable,
 void MidiFollow::noteMessageReceivedForSpecificTrack(MIDICable& cable, bool on, int32_t channel, int32_t note,
                                                      int32_t velocity, bool* doingMidiThru,
                                                      bool shouldRecordNotesNowNow, ModelStack* modelStack,
-                                                     Output* specific_track, int32_t specific_track_index) {
+                                                     Output* specific_track, int32_t specific_track_index,
+                                                     Output* selected_track) {
+	if (specific_track_index < 0 || specific_track_index >= kNumMIDIFollowChannelTrackTypes) {
+		return;
+	}
 	MIDIMatchType match = checkMidiFollowMatchForSpecificTrack(cable, channel, specific_track_index);
-	if (match != MIDIMatchType::NO_MATCH) {
-		// obtain active clip for specific track
-		Clip* clip = specific_track->getActiveClip();
+	if (match == MIDIMatchType::NO_MATCH) {
+		return;
+	}
+	Clip** stored = trackClipForLastNoteReceived[specific_track_index];
 
-		if (note >= 0 && note <= 127) {
-			sendNoteToClip(cable, clip, match, on, channel, note, velocity, doingMidiThru, shouldRecordNotesNowNow,
-			               modelStack, false);
-		}
-		// all notes off
-		else if (note == ALL_NOTES_OFF) {
-			for (int32_t i = 0; i <= 127; i++) {
+	// A note-off goes where its note-on went, whatever column that track is in now (review 6.2)
+	if (!on && note >= 0 && note <= 127 && stored[note] != nullptr) {
+		Clip* clip = stored[note];
+		stored[note] = nullptr;
+		sendNoteToClip(cable, clip, match, on, channel, note, velocity, doingMidiThru, shouldRecordNotesNowNow,
+		               modelStack, false);
+		return;
+	}
+
+	// all notes off: first whatever is still held through this track channel, wherever it went
+	if (note == ALL_NOTES_OFF) {
+		for (int32_t i = 0; i <= 127; i++) {
+			if (stored[i] != nullptr) {
+				Clip* clip = stored[i];
+				stored[i] = nullptr;
 				sendNoteToClip(cable, clip, match, on, channel, i, velocity, doingMidiThru, shouldRecordNotesNowNow,
 				               modelStack, false);
 			}
+		}
+	}
+
+	// if track is not null and we did not already send message to this track through A/B/C
+	if (specific_track == nullptr || specific_track == selected_track) {
+		return;
+	}
+
+	// obtain active clip for specific track
+	Clip* clip = specific_track->getActiveClip();
+
+	if (note >= 0 && note <= 127) {
+		Output* sentTo = sendNoteToClip(cable, clip, match, on, channel, note, velocity, doingMidiThru,
+		                                shouldRecordNotesNowNow, modelStack, false);
+		if (on && sentTo != nullptr && clip != nullptr && clip->type == ClipType::INSTRUMENT) {
+			stored[note] = clip;
+		}
+	}
+	// all notes off
+	else if (note == ALL_NOTES_OFF) {
+		for (int32_t i = 0; i <= 127; i++) {
+			sendNoteToClip(cable, clip, match, on, channel, i, velocity, doingMidiThru, shouldRecordNotesNowNow,
+			               modelStack, false);
 		}
 	}
 }
@@ -1182,7 +1278,8 @@ namespace {
 /// active clip of the track under the cursor) and only ever reaches that clip's params, so the
 /// default Morph CC could never reach Morph. In the song-level views - Song, Arranger and
 /// Performance - the Morph CC goes straight to the song's Morph param instead. In a clip view it
-/// stays that clip's CC (on a synth, CC 102 is Env 3 attack).
+/// stays that clip's CC. The default Morph CC (4) is not a sound param, so this route takes
+/// nothing away from stock (fix #22: it used to be 102, upstream's Env 3 attack).
 bool morphCCGoesToSong() {
 	RootUI* rootUI = getRootUI();
 	if (!rootUI || !currentSong) {
@@ -1415,6 +1512,10 @@ void MidiFollow::handleReceivedCC(MIDICable& cable, ModelStackWithTimelineCounte
 	uint8_t globalParamId = ccToGlobalParam[ccNumber];
 	if (soundParamId == PARAM_ID_NONE && globalParamId == PARAM_ID_NONE) {
 		// Abort
+		return;
+	}
+	// A switched-Off Rudement effect's CC does nothing, as in stock (fix #30)
+	if (ccParamSwitchedOff(clip, soundParamId, globalParamId)) {
 		return;
 	}
 
@@ -1665,6 +1766,10 @@ void MidiFollow::sendCCWithoutModelStackForMidiFollowFeedback(bool isAutomation)
 		for (int32_t ccNumber = 0; ccNumber <= kMaxMIDIValue; ccNumber++) {
 			uint8_t soundParamId = ccToSoundParam[ccNumber];
 			uint8_t globalParamId = ccToGlobalParam[ccNumber];
+			// no feedback for a switched-Off Rudement effect (fix #30)
+			if (ccParamSwitchedOff(clip, soundParamId, globalParamId)) {
+				continue;
+			}
 			// obtain the model stack for the parameter that has been learned
 			ModelStackWithAutoParam* modelStackWithParam =
 			    getModelStackWithParam(modelStackWithTimelineCounter, clip, soundParamId, globalParamId, false);
@@ -2286,16 +2391,44 @@ void MidiFollow::readDefaultMappingsFromFile(Deserializer& reader) {
 		reader.exitTag();
 	}
 
-	// Morph moved from CC 90 to CC 102 (see init()). A MIDIFollow.XML written before the move still says 90,
-	// where it collides with the Gristleator Pattern, so move it on load as long as 102 is free.
-	if (globalParamToCC[params::UNPATCHED_MORPH] == 90 && ccToGlobalParam[102] == PARAM_ID_NONE) {
-		if (ccToGlobalParam[90] == params::UNPATCHED_MORPH) {
-			ccToGlobalParam[90] = (globalParamToCC[params::UNPATCHED_GRISTLE_PATTERN] == 90)
-			                         ? static_cast<uint8_t>(params::UNPATCHED_GRISTLE_PATTERN)
-			                         : static_cast<uint8_t>(PARAM_ID_NONE);
+	// Morph's old defaults were 90 (collides with the Gristleator Pattern) and then 102 (upstream's Env 3
+	// attack, taken over in the song-level views). A MIDIFollow.XML written by an older build still says
+	// one of them: move Morph to its default, CC 4, as long as nothing in the file has taken CC 4 (fix #22).
+	{
+		uint8_t oldCC = globalParamToCC[params::UNPATCHED_MORPH];
+		if ((oldCC == 90 || oldCC == 102) && ccToGlobalParam[4] == PARAM_ID_NONE
+		    && ccToSoundParam[4] == PARAM_ID_NONE) {
+			if (ccToGlobalParam[oldCC] == params::UNPATCHED_MORPH) {
+				ccToGlobalParam[oldCC] = PARAM_ID_NONE;
+			}
+			ccToGlobalParam[4] = params::UNPATCHED_MORPH;
+			globalParamToCC[params::UNPATCHED_MORPH] = 4;
 		}
-		ccToGlobalParam[102] = params::UNPATCHED_MORPH;
-		globalParamToCC[params::UNPATCHED_MORPH] = 102;
+	}
+
+	// Fix #22: Gristle On on 89 and the Slicer's Pattern on 90 were this firmware's old defaults, and
+	// clash with upstream's per-track mute (89) / solo (90). A file written by an older build still
+	// says so; take those two mappings out (they now have no default, so nothing refills them).
+	dropMappingFromFile(params::UNPATCHED_START + params::UNPATCHED_GRISTLE_ON, params::UNPATCHED_GRISTLE_ON,
+	                    MIDI_CC_MUTE);
+	dropMappingFromFile(params::UNPATCHED_START + params::UNPATCHED_GRISTLE_PATTERN,
+	                    params::UNPATCHED_GRISTLE_PATTERN, MIDI_CC_SOLO);
+}
+
+/// Takes one old default out of the mappings just read from MIDIFollow.XML: the sound param
+/// (soundParamId) and the global param (globalParamId) lose `cc` if that is what they are on.
+void MidiFollow::dropMappingFromFile(int32_t soundParamId, int32_t globalParamId, int32_t cc) {
+	if (soundParamToCC[soundParamId] == cc) {
+		soundParamToCC[soundParamId] = MIDI_CC_NONE;
+		if (ccToSoundParam[cc] == soundParamId) {
+			ccToSoundParam[cc] = PARAM_ID_NONE;
+		}
+	}
+	if (globalParamToCC[globalParamId] == cc) {
+		globalParamToCC[globalParamId] = MIDI_CC_NONE;
+		if (ccToGlobalParam[cc] == globalParamId) {
+			ccToGlobalParam[cc] = PARAM_ID_NONE;
+		}
 	}
 }
 

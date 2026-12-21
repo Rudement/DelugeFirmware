@@ -28,7 +28,8 @@ namespace deluge::gui::menu_item::midi_fx {
 /// The pages are FIXED layout, which shows an irrelevant item as a dash rather than dropping it, so
 /// the strip needs that explicit skip; the vertical menus need nothing more.
 ///
-/// Presentation only, like rf::Gated: the effects keep running on a song that uses them.
+/// Off also bypasses the effects themselves in playback (modulation::midi_fx::masterSwitchOn), so a
+/// song that uses them plays as written until the switch is On again; its values are kept.
 [[nodiscard]] inline bool midiFxSwitchedOn() {
 	return runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::MidiFx);
 }

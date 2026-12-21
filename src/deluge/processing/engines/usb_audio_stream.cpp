@@ -54,6 +54,8 @@ void invalidate_range_all_caches(uintptr_t start, uintptr_t end);
 extern uint16_t fifoSels[];
 
 volatile uint8_t usbReturnPipeUnderDma = 0;
+
+uint8_t usbAudioInDescriptor = 0;
 }
 
 namespace {
@@ -357,7 +359,7 @@ uint32_t rxDmaReadOffset = 0;
 uint32_t returnLevelSetting = USBAudioStream::kReturnLevelDefault;
 
 /// Which pair is summed into the song's mix, 1-based, or zero for none.
-uint32_t masterReturnPair = 1;
+uint32_t masterReturnPair = 0;
 
 /// Pairs a track has taken as its input this window, as (1 << (pair - 1)). Rebuilt every window from the tracks
 /// that actually read, so a track that stops monitoring hands its pair back to the master.
@@ -926,15 +928,26 @@ void prepareStandbyPacket() {
 
 /// Points D0FIFO at the audio pipe for the life of the stream. The request line goes up only after the select has
 /// taken, as the vendor driver does it.
-void configureAudioDmaFifo() {
+///
+/// Fix #10 (review 8.4): the wait for the select to take is bounded, as its twin in startReturnDma() already was.
+/// Unbounded, a pipe select that never took held the whole unit in this loop - and this runs from the audio routine,
+/// so also during a song load. False when it did not take; the caller tears the stream down and the next service
+/// pass tries again.
+bool configureAudioDmaFifo() {
 	usb_regadr_t reg = usbRegisters();
 	const uint16_t want = (uint16_t)(USB_CFG_PAUDIO_ISO_IN | USB_MBW_32);
+	uint32_t guard = 0;
 	do {
 		reg->D0FIFOSEL = want;
+		if (++guard > 2000u) {
+			reg->D0FIFOSEL = USB_MBW_32; // nothing selected, no request line
+			return false;
+		}
 	} while ((reg->D0FIFOSEL & USB_CURPIPE) != USB_CFG_PAUDIO_ISO_IN);
 	reg->D0FBCFG = kFifoAccess32Byte;
 	reg->D0FIFOSEL = (uint16_t)(want | USB_DREQE);
 	audioDmaConfigured = true;
+	return true;
 }
 
 /// Commits the packet the controller has finished moving. A transmit DMA leaves the plane loaded but unsent, so
@@ -1141,7 +1154,10 @@ void serviceStream() {
 		if (!standbyReady) {
 			prepareStandbyPacket();
 		}
-		configureAudioDmaFifo();
+		if (!configureAudioDmaFifo()) {
+			stopStream();
+			return;
+		}
 		if (!audioDmaInterruptArmed) {
 			setupAndEnableInterrupt(audioDmaTransferComplete, INTC_ID_DMAINT0 + kAudioDmaChannel, 5);
 			audioDmaInterruptArmed = true;
@@ -1214,7 +1230,14 @@ void captureInto(uint32_t channel, const int32_t* mixNow, uint32_t numSamples, i
 
 namespace deluge::processing::engines {
 
+bool USBAudioStream::active() {
+	return usbAudioInDescriptor != 0u;
+}
+
 void USBAudioStream::service() {
+	if (usbAudioInDescriptor == 0u) {
+		return; // no audio interface this power-on: the pipes are never opened
+	}
 	// parkAudioDmaPort times out on the cycle counter, which a release build does not otherwise start.
 	static bool cycleCounterStarted = false;
 	if (!cycleCounterStarted) {
@@ -1275,7 +1298,7 @@ void USBAudioStream::removeTrackFromMix(int32_t* mixNow, uint32_t numSamples) {
 }
 
 void USBAudioStream::compensate(StereoSample* buffer, int32_t* reverbSend, uint32_t numSamples) {
-	if (compensationFrames == 0 || buffer == nullptr || reverbSend == nullptr) {
+	if (usbAudioInDescriptor == 0u || compensationFrames == 0 || buffer == nullptr || reverbSend == nullptr) {
 		return;
 	}
 	const uint32_t delay = compensationFrames;
@@ -1312,7 +1335,7 @@ uint32_t USBAudioStream::getCompensationMs() {
 }
 
 void USBAudioStream::mixReturn(StereoSample* buffer, uint32_t numSamples) {
-	if (buffer == nullptr || numSamples == 0 || masterReturnPair == 0) {
+	if (usbAudioInDescriptor == 0u || buffer == nullptr || numSamples == 0 || masterReturnPair == 0) {
 		return;
 	}
 	if ((returnPairsClaimed & (1u << (masterReturnPair - 1u))) != 0) {

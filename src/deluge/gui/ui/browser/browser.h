@@ -116,6 +116,9 @@ public:
 
 	static String currentDir;
 	static CStringArray fileItems;
+	/// The browser whose folder fileItems currently holds (every browser shares the one list), or nullptr when it is
+	/// empty. Compared only, never dereferenced. LoadSongUI checks it before stepping to the next song.
+	static Browser const* fileItemsOwner;
 	static int32_t numFileItemsDeletedAtStart;
 	static int32_t numFileItemsDeletedAtEnd;
 	// These hold the displayName of the boundary FileItem kept when we cull items off either end of the list to stay

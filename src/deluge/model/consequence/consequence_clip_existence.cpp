@@ -19,6 +19,10 @@
 #include "definitions_cxx.hpp"
 #include "hid/display/display.h"
 #include "io/debug/log.h"
+#include "io/midi/midi_follow.h"
+#include "model/instrument/elixir_roll.h"
+#include "modulation/morph.h"
+#include "model/song/track_link.h"
 #include "memory/general_memory_allocator.h"
 #include "model/clip/audio_clip.h"
 #include "model/clip/clip_array.h"
@@ -41,6 +45,10 @@ ConsequenceClipExistence::ConsequenceClipExistence(Clip* newClip, ClipArray* new
 
 void ConsequenceClipExistence::prepareForDestruction(int32_t whichQueueActionIn, Song* song) {
 	if (whichQueueActionIn != util::to_underlying(type)) {
+		midiFollow.removeClip(clip); // About to be freed without going through Song::deleteClipObject() (fix #7)
+		deluge::elixir_roll::forgetClip(clip); // fix #8: same for a held stutter-knob roll
+		morph.forget(clip);                    // fix #17: and for Morph's bank
+		deluge::model::track_link::forgetClip(clip); // fix #27: and for Track Edit
 		song->deleteBackedUpParamManagersForClip(clip);
 
 #if ALPHA_OR_BETA_VERSION
@@ -99,6 +107,18 @@ Error ConsequenceClipExistence::revert(TimeType time, ModelStack* modelStack) {
 	}
 
 	else { // (Re-)delete
+
+		// Undo of a recorded Clip (or redo of an arranger delete) takes it out of the Song but keeps it alive in the
+		// undo log, to be freed later in prepareForDestruction(). MIDI Follow must let go of it now, while it is out of
+		// the Song: a grid lock left on it would pulse a pad that isn't there and dangle once the log is trimmed
+		// (fix #7, review 6.1).
+		midiFollow.removeClip(clip);
+		// A Kit Repeat / Elixir roll held on it ends too, while the clip is still in the Song so its note-off goes out
+		// (fix #8, reviews 11.3 / 13.2).
+		deluge::elixir_roll::forgetClip(clip);
+		// Fix #27 (review 4.3): Track Edit's gold knobs may be on this clip. The next knob turn starts a new undo
+		// action, which empties the redo log and frees this clip, and the turn would then write into it.
+		deluge::model::track_link::forgetClip(clip);
 
 		// Make sure the currentClip isn't left pointing to this Clip. Most of the time, ActionLogger::revertAction()
 		// reverts currentClip so we don't have to worry about it - but not if action->currentClip is NULL!

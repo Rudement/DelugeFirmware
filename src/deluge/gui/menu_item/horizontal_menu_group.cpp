@@ -25,6 +25,13 @@
 namespace deluge::gui::menu_item {
 
 std::string_view HorizontalMenuGroup::getTitle() const {
+	// current_menu_ is only set once the group is first drawn (preparePaging). In between - just after a group is
+	// opened or paged into for the first time - something else can already ask for the title: Knob Layer's feedback
+	// task asks every 50 ms to send the E16 its page name. Dereferencing the null pointer called through garbage and
+	// froze the unit (Dec 11 2026, on the E16 while paging menus). Until then, the group's own title.
+	if (current_menu_ == nullptr) {
+		return HorizontalMenu::getTitle();
+	}
 	return current_menu_->getTitle();
 }
 
@@ -199,6 +206,10 @@ void HorizontalMenuGroup::switchVisiblePage(int32_t direction) {
 	if (display->hasPopupOfType(PopupType::NOTIFICATION)) {
 		display->cancelPopup();
 	}
+}
+
+bool HorizontalMenuGroup::isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const {
+	return std::ranges::any_of(menus_, [&](auto menu) { return menu->isRelevant(modControllable, whichThing); });
 }
 
 bool HorizontalMenuGroup::hasItem(const MenuItem* item) {

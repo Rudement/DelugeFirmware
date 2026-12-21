@@ -60,12 +60,14 @@ public:
 				if (thisDrum->type == DrumType::SOUND) {
 					auto* soundDrum = static_cast<SoundDrum*>(thisDrum);
 					soundDrum->outputMidiChannel = value;
+					soundDrum->prepareMidiOutLedger();
 				}
 			}
 		}
 		// Or, the normal case of just one sound
 		else {
 			soundEditor.currentSound->outputMidiChannel = value;
+			soundEditor.currentSound->prepareMidiOutLedger();
 		}
 	}
 

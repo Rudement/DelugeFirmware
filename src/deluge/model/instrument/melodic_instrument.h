@@ -91,12 +91,9 @@ public:
 	/// Hard stop for anything the MIDI FX chain has pending. Safe to call when there is none.
 	void flushMidiFx();
 
-	/// Sends the note-offs a MIDI FX flush produced.
-	///
-	/// Does nothing by default, and that is correct for a Sound: every path that calls flush has
-	/// already cut its voices by other means. It matters for outputs that go somewhere else - a
-	/// note this firmware generated and sent to an external synth is one nothing else knows about,
-	/// so if this does not release it, nothing will.
+	/// Sends the note-offs a MIDI FX flush produced. Overridden by NonAudioInstrument and, since
+	/// review 2.1, SoundInstrument: the stop path releases only rows still sequenced, so a Gate Time
+	/// note held past its end, a Delay repeat or a Retrig hit is one nothing else knows about.
 	virtual void dispatchMidiFxFlushNoteOffs(ArpReturnInstruction& instruction) {}
 
 	Arpeggiator arpeggiator;

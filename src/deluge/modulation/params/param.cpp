@@ -19,9 +19,15 @@
 #include "definitions_cxx.hpp"
 #include "gui/l10n/l10n.h"
 #include "gui/l10n/strings.h"
+#include "model/clip/instrument_clip.h"
+#include "model/drum/drum.h"
+#include "model/instrument/elixir_roll.h"
+#include "model/instrument/kit.h"
 #include "model/mod_controllable/filters/filter_config.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/song/song.h"
+#include "processing/sound/sound.h"
+#include "processing/sound/sound_drum.h"
 #include "util/container/enum_to_string_map.hpp"
 #include <cstring>
 
@@ -30,6 +36,21 @@ namespace deluge::modulation::params {
 bool isParamBipolar(Kind kind, int32_t paramID) {
 	return (kind == Kind::PATCH_CABLE) || isParamPan(kind, paramID) || isParamPitch(kind, paramID)
 	       || isParamPitchBend(kind, paramID);
+}
+
+namespace {
+Sound* elixirSoundOf(ModControllableAudio* modControllable);
+bool kitRowRepeats(ModControllableAudio* modControllable);
+} // namespace
+
+bool isParamElixirMacro(Kind kind, int32_t paramID, ModControllableAudio* modControllable) {
+	return kind == Kind::PATCHED && (paramID == LOCAL_OSC_A_PHASE_WIDTH || paramID == LOCAL_OSC_A_WAVE_INDEX)
+	       && elixirSoundOf(modControllable) != nullptr;
+}
+
+bool isParamElixirKnob(Kind kind, int32_t paramID) {
+	return kind == Kind::UNPATCHED_SOUND && paramID >= UNPATCHED_SOUND_ELIXIR_ATTACK
+	       && paramID <= UNPATCHED_SOUND_ELIXIR_LFO_AMOUNT;
 }
 
 bool isParamPan(Kind kind, int32_t paramID) {
@@ -71,6 +92,22 @@ bool isParamStutter(Kind kind, int32_t paramID) {
 }
 
 bool isParamQuantizedStutter(Kind kind, int32_t paramID, ModControllableAudio* modControllableAudio) {
+	// An Elixir row's stutter knob is its roll, which always steps in note lengths.
+	if ((kind == Kind::UNPATCHED_GLOBAL || kind == Kind::UNPATCHED_SOUND)
+	    && static_cast<UnpatchedShared>(paramID) == UNPATCHED_STUTTER_RATE && modControllableAudio != nullptr
+	    && !modControllableAudio->isSong()) {
+		if (kind == Kind::UNPATCHED_SOUND && static_cast<Sound*>(modControllableAudio)->isElixir()) {
+			return true;
+		}
+		if (kind == Kind::UNPATCHED_GLOBAL && modControllableAudio->isKit() && getCurrentClip() != nullptr
+		    && getCurrentClip()->type == ClipType::INSTRUMENT
+		    && static_cast<InstrumentClip*>(getCurrentClip())->affectEntire) {
+			Drum* drum = static_cast<Kit*>(modControllableAudio)->selectedDrum;
+			if (drum != nullptr && drum->type == DrumType::SOUND && static_cast<SoundDrum*>(drum)->isElixir()) {
+				return true;
+			}
+		}
+	}
 	return (kind == Kind::UNPATCHED_GLOBAL || kind == Kind::UNPATCHED_SOUND)
 	       && static_cast<UnpatchedShared>(paramID) == UNPATCHED_STUTTER_RATE && modControllableAudio
 	       && (modControllableAudio->stutterConfig.useSongStutter
@@ -187,8 +224,83 @@ char const* getPatchedParamShortName(ParamType type) {
 	}
 }
 
+namespace {
+/// Elixir Drums' Decay and Tone ride OSC 1's pulse width and wave index; on an Elixir sound they go
+/// by their own names. nullptr for anything else. (Only a Sound has patched params, so a patched
+/// param's modControllable is one.)
+/// The Elixir sound a knob is on: the sound itself, or (AFFECT ENTIRE) the kit's selected row.
+/// nullptr if it isn't an Elixir sound. (Only a Sound has patched params, so a patched param's
+/// modControllable that is not a kit or the song is one.)
+Sound* elixirSoundOf(ModControllableAudio* modControllable) {
+	if (modControllable == nullptr || modControllable->isSong()) {
+		return nullptr;
+	}
+	Sound* sound;
+	if (modControllable->isKit()) {
+		Drum* drum = static_cast<Kit*>(modControllable)->selectedDrum;
+		if (drum == nullptr || drum->type != DrumType::SOUND) {
+			return nullptr;
+		}
+		sound = static_cast<SoundDrum*>(drum);
+	}
+	else {
+		sound = static_cast<Sound*>(modControllable);
+	}
+	return sound->isElixir() ? sound : nullptr;
+}
+
+/// The stutter knob repeats here: an Elixir row always, any other kit sound row while Kit Repeat is on (or a
+/// kit with such a row selected).
+bool kitRowRepeats(ModControllableAudio* modControllable) {
+	if (modControllable == nullptr || modControllable->isSong()) {
+		return false;
+	}
+	Sound* sound;
+	if (modControllable->isKit()) {
+		Drum* drum = static_cast<Kit*>(modControllable)->selectedDrum;
+		if (drum == nullptr || drum->type != DrumType::SOUND) {
+			return false;
+		}
+		sound = static_cast<SoundDrum*>(drum);
+	}
+	else {
+		sound = static_cast<Sound*>(modControllable);
+		if (!sound->isDrum()) {
+			return false;
+		}
+	}
+	return sound->isElixir() || deluge::elixir_roll::kitRepeatOn();
+}
+
+char const* elixirPatchedParamName(ParamType p, ModControllableAudio* modControllable) {
+	using enum l10n::String;
+	Sound* sound = elixirSoundOf(modControllable);
+	if (sound == nullptr) {
+		return nullptr;
+	}
+	if (p == LOCAL_OSC_A_PHASE_WIDTH) {
+		return l10n::get(STRING_FOR_ELIXIR_DECAY);
+	}
+	if (p == LOCAL_OSC_A_WAVE_INDEX) {
+		switch (static_cast<dsp::elixir::Model>(sound->sources[0].elixirPatch.model)) {
+		case dsp::elixir::Model::SNARE:
+			return l10n::get(STRING_FOR_ELIXIR_NOISE_MIX);
+		case dsp::elixir::Model::CYMBAL:
+		case dsp::elixir::Model::HIHAT:
+			return l10n::get(STRING_FOR_ELIXIR_MOD_1_AMOUNT);
+		default:
+			return l10n::get(STRING_FOR_ELIXIR_PITCH_MOD);
+		}
+	}
+	return nullptr;
+}
+} // namespace
+
 char const* getPatchedParamShortName(ParamType type, ModControllableAudio* modControllable) {
 	if (modControllable != nullptr) {
+		if (char const* name = elixirPatchedParamName(type, modControllable)) {
+			return name;
+		}
 		// See getParamDisplayName: the ladder filters rename morph after what it actually does.
 		if (type == LOCAL_LPF_MORPH
 		    && dsp::filter::SpecificFilter(modControllable->lpfMode).getFamily()
@@ -359,6 +471,12 @@ char const* getParamDisplayName(Kind kind, int32_t p) {
 		    [UNPATCHED_SOUND_CLOUDS_SPREAD - unc] = STRING_FOR_CLOUDS_SPREAD,
 		    [UNPATCHED_SOUND_CLOUDS_FEEDBACK - unc] = STRING_FOR_CLOUDS_FEEDBACK,
 		    [UNPATCHED_SOUND_CLOUDS_REVERB - unc] = STRING_FOR_CLOUDS_REVERB,
+		    [UNPATCHED_SOUND_ELIXIR_ATTACK - unc] = STRING_FOR_ELIXIR_ATTACK,
+		    [UNPATCHED_SOUND_ELIXIR_CUTOFF - unc] = STRING_FOR_ELIXIR_CUTOFF,
+		    [UNPATCHED_SOUND_ELIXIR_RESONANCE - unc] = STRING_FOR_ELIXIR_RESONANCE,
+		    [UNPATCHED_SOUND_ELIXIR_DRIVE - unc] = STRING_FOR_ELIXIR_DRIVE,
+		    [UNPATCHED_SOUND_ELIXIR_LFO_RATE - unc] = STRING_FOR_ELIXIR_LFO_RATE,
+		    [UNPATCHED_SOUND_ELIXIR_LFO_AMOUNT - unc] = STRING_FOR_ELIXIR_LFO_AMOUNT,
 		};
 		return l10n::get(NAMES[p - unc]);
 	}
@@ -408,6 +526,16 @@ char const* getParamDisplayName(Kind kind, int32_t p, ModControllableAudio* modC
 	using enum l10n::String;
 
 	if (modControllable != nullptr) {
+		if (kind == Kind::PATCHED) {
+			if (char const* name = elixirPatchedParamName(p, modControllable)) {
+				return name;
+			}
+		}
+		// With Kit Repeat on, a kit row's stutter knob is Repeat (model/instrument/elixir_roll.h).
+		if ((kind == Kind::UNPATCHED_SOUND || kind == Kind::UNPATCHED_GLOBAL) && p == UNPATCHED_STUTTER_RATE
+		    && kitRowRepeats(modControllable)) {
+			return l10n::get(STRING_FOR_ELIXIR_FILL);
+		}
 		bool isLPFMorph = (kind == Kind::PATCHED && p == LOCAL_LPF_MORPH)
 		                  || (kind == Kind::UNPATCHED_GLOBAL && p == UnpatchedGlobal::UNPATCHED_LPF_MORPH);
 		bool isHPFMorph = (kind == Kind::PATCHED && p == LOCAL_HPF_MORPH)
@@ -494,6 +622,20 @@ constexpr char const* paramNameForFileConst(Kind const kind, ParamType const par
 			return "cloudsFeedback";
 		case UNPATCHED_SOUND_CLOUDS_REVERB:
 			return "cloudsReverb";
+
+		// Elixir Drums' gold knobs.
+		case UNPATCHED_SOUND_ELIXIR_ATTACK:
+			return "lxrAttack";
+		case UNPATCHED_SOUND_ELIXIR_CUTOFF:
+			return "lxrCutoff";
+		case UNPATCHED_SOUND_ELIXIR_RESONANCE:
+			return "lxrResonance";
+		case UNPATCHED_SOUND_ELIXIR_DRIVE:
+			return "lxrDrive";
+		case UNPATCHED_SOUND_ELIXIR_LFO_RATE:
+			return "lxrLfoRate";
+		case UNPATCHED_SOUND_ELIXIR_LFO_AMOUNT:
+			return "lxrLfoAmount";
 
 		default:
 		    // Fall through to the other param kind handling
