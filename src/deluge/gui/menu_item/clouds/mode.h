@@ -35,6 +35,7 @@ namespace deluge::gui::menu_item::clouds_fx {
 /// ~180 KB working buffer rather than merely muting it.
 class Mode final : public Selection {
 public:
+	bool knobLayerAllowed() override { return false; } // allocates ~180 KB: not from an E16 Random burst
 	/// Hidden along with the rest of Clouds when the community feature is switched off. The effect
 	/// itself keeps running, so a song already using Clouds is unaffected by hiding its menus.
 	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {

@@ -17,6 +17,7 @@
 
 #include "modulation/midi_fx/delay_fx.h"
 #include "modulation/arpeggiator.h"
+#include "playback/playback_handler.h"
 #include "util/functions.h"
 #include <algorithm>
 
@@ -81,6 +82,12 @@ bool DelayFx::onNoteEvent(const MidiFxContext& context, ArpReturnInstruction& in
 		return true;
 	}
 	if (context.pool == nullptr) {
+		return true;
+	}
+	// Review MFX-2: echoes are counted in clock ticks, so with no clock running nothing would time them. A pad or
+	// key played while stopped armed echoes that then all came out just after the next PLAY, and up to four of
+	// them held every echo slot so new notes got none. With the transport stopped, a note plays undelayed.
+	if (!playbackHandler.isEitherClockActive()) {
 		return true;
 	}
 	ArpNote* source = instruction.arpNoteOn;
@@ -264,7 +271,9 @@ int32_t DelayFx::tick(const MidiFxContext& context, uint32_t clipCurrentPos, Arp
 			echo.divisionTicks = std::max<int32_t>(
 			    1, (echo.divisionTicks * (100 + context.settings->delayFbClockPercent)) / 100);
 		}
-		echo.ticksToNextOn = echo.divisionTicks;
+		// Review MFX-7: carry any lateness (a retry lands on the next tick, not the same one), so one late repeat doesn't
+		// push the whole rest of the tail a tick late. Never less than a tick ahead.
+		echo.ticksToNextOn = std::max<int32_t>(1, echo.ticksToNextOn + echo.divisionTicks);
 		soonest = std::min(soonest, std::min(echo.gateTicks, echo.divisionTicks));
 	}
 

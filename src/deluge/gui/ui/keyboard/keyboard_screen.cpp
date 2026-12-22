@@ -308,7 +308,9 @@ static void captureDumpToCurrentClip() {
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStack* modelStack = setupModelStackWithSong(modelStackMemory, currentSong);
 	ModelStackWithTimelineCounter* mstc = modelStack->addTimelineCounter(clip);
-	Action* action = actionLogger.getNewAction(ActionType::RECORD, ActionAddition::ALLOWED);
+	// Review UI-1: its own undo step (not merged into a recording just before it), so one undo takes back exactly
+	// this capture, length included.
+	Action* action = actionLogger.getNewAction(ActionType::RECORD, ActionAddition::NOT_ALLOWED);
 
 	uint32_t samplesPerTick = playbackHandler.getTimePerInternalTick();
 	if (samplesPerTick == 0) {
@@ -349,9 +351,9 @@ static void captureDumpToCurrentClip() {
 		target = kMaxSequenceLength;
 	}
 	if (target > clip->loopLength) {
-		int32_t oldLength = clip->loopLength;
-		clip->loopLength = target;
-		clip->lengthChanged(mstc, oldLength, action); // extend the clip to hold the full phrase
+		// Extend the clip to hold the full phrase the way stock lengthens a clip (review UI-1): undo puts the length
+		// back, and sync scaling, the output and playback are told.
+		currentSong->setClipLength(clip, target, action);
 	}
 
 	int32_t added = 0;
@@ -847,9 +849,11 @@ ActionResult KeyboardScreen::buttonAction(deluge::hid::Button b, bool on, bool i
 	}
 
 	// Retrospective MIDI capture: SHIFT + RECORD dumps the background noodle buffer into this clip.
+	// Review UI-4: with nothing captured, or on a kit (melodic only), SHIFT + RECORD falls through to stock resampling.
 	else if (b == RECORD && on && Buttons::isShiftButtonPressed()
 	         && runtimeFeatureSettings.get(RuntimeFeatureSettingType::RetrospectiveCapture)
-	                == RuntimeFeatureStateToggle::On) {
+	                == RuntimeFeatureStateToggle::On
+	         && g_captureCount > 0 && getCurrentOutputType() != OutputType::KIT) {
 		if (inCardRoutine) {
 			return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 		}
@@ -996,7 +1000,8 @@ void KeyboardScreen::selectEncoderAction(int8_t offset) {
 
 		bool useSharps = FlashStorage::defaultUseSharps;
 		toggleScaleModeOnButtonRelease = false;
-		int32_t newRootNote = ((currentSong->key.rootNote + kOctaveSize) + offset) % kOctaveSize;
+		// offset can be more than an octave down (a fast turn), and C's % keeps the sign, so wrap into 0..11 properly
+		int32_t newRootNote = (((currentSong->key.rootNote + offset) % kOctaveSize) + kOctaveSize) % kOctaveSize;
 		instrumentClipView.setupChangingOfRootNote(newRootNote);
 
 		char noteName[3] = {0};

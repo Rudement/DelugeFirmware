@@ -1125,7 +1125,7 @@ int32_t fxCcValue(const CcSlot& slot) {
 		return field == nullptr ? 0 : ccFromList(fx.*field, count);
 	}
 	case CcKind::FX_P:
-		return fx.p[slot.count & 3];
+		return std::min<int32_t>(fx.p[slot.count & 3], 127); // review ELX-2: never a status byte to the E16
 	default:
 		return -1;
 	}

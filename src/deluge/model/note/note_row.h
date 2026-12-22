@@ -117,6 +117,7 @@ public:
 	                              Note* note = nullptr);
 	bool generateRepeats(ModelStackWithNoteRow* modelStack, uint32_t oldLength, uint32_t newLength,
 	                     int32_t numRepeatsRounded, Action* action);
+	void fadeOutEndlessElixir(); // an endless (127) Elixir hit on this row's drum fades out
 	void toggleMute(ModelStackWithNoteRow* modelStack, bool clipIsActiveAndPlaybackIsOn);
 	void maybeStartLateNote(ModelStackWithNoteRow* modelStack, int32_t effectiveActualCurrentPos);
 	bool hasNoNotes();

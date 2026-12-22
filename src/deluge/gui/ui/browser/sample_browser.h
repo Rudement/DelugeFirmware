@@ -62,12 +62,21 @@ public:
 	bool renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth],
 	                    uint8_t occupancyMask[][kDisplayWidth + kSideBarWidth], bool drawUndefinedArea = true) override;
 	void exitAndNeverDeleteDrum();
+	/// Leaves the browser for the horizontal menu it was opened from, if any, once a file is chosen
+	void exitToMenuHeadingTo();
+	/// Opens the horizontal menu a file was chosen from, if any, focused on the item it was chosen with
+	static void openMenuHeadingTo(deluge::gui::menu_item::HorizontalMenu* parentMenu, MenuItem* menuItem);
 
 	String lastFilePathLoaded;
 
-	// menus to open when a sample file is selected
+	// menus to open when a sample file is selected. Only valid for one browser session.
+	// should be cleared on exit or failure
 	deluge::gui::menu_item::HorizontalMenu* parentMenuHeadingTo{nullptr};
 	MenuItem* menuItemHeadingTo{nullptr};
+	void clearMenuHeadingTo() {
+		parentMenuHeadingTo = nullptr;
+		menuItemHeadingTo = nullptr;
+	}
 
 	// ui
 	UIType getUIType() override { return UIType::SAMPLE_BROWSER; }

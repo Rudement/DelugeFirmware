@@ -107,6 +107,9 @@ extern void songLoaded(Song* song);
 
 GlobalMIDICommand pendingGlobalMIDICommand = GlobalMIDICommand::NONE; // -1 means none
 int32_t pendingGlobalMIDICommandNumClustersWritten;
+// Review MIO-4: Morph Capture and Dice MIDI commands wait here for slowRoutine().
+static bool pendingMorphCapture = false;
+static bool pendingDiceRoll = false;
 extern uint8_t currentlyAccessingCard;
 
 // FineTempoKnob variable
@@ -179,6 +182,17 @@ void PlaybackHandler::routine() {
 }
 
 void PlaybackHandler::slowRoutine() {
+	// Review MIO-4: Morph Capture and Dice from a MIDI command, done here rather than from the MIDI receive path.
+	if ((pendingMorphCapture || pendingDiceRoll) && !currentlyAccessingCard && currentSong != nullptr) {
+		if (pendingMorphCapture) {
+			pendingMorphCapture = false;
+			morph.capture();
+		}
+		if (pendingDiceRoll) {
+			pendingDiceRoll = false;
+			currentSong->rollSpiceDice();
+		}
+	}
 	// See if any MIDI commands are pending which couldn't be actioned before (see comments in tryGlobalMIDICommands())
 	if (pendingGlobalMIDICommand != GlobalMIDICommand::NONE && !currentlyAccessingCard) {
 
@@ -1752,6 +1766,7 @@ void PlaybackHandler::doSongSwap(bool preservePlayPosition) {
 	morph.adoptPending(); // the loaded song's saved morph slots, now that it is current
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
 	preLoadedSong = nullptr;
+	preLoadedSongIsComplete = false;
 	loadSongUI.deletedPartsOfOldSong = false;
 
 	currentSong->sendAllMIDIPGMs();
@@ -3235,7 +3250,9 @@ bool PlaybackHandler::tryGlobalMIDICommands(MIDICable& cable, int32_t channel, i
 			case GlobalMIDICommand::MORPH_CAPTURE:
 				// Momentary, and like DICE with no note-off half: a capture is an instant, not a
 				// state you hold. Nothing in tryGlobalMIDICommandsOff answers for this one.
-				morph.capture();
+				// Review MIO-4: pended like UNDO/REDO - a capture walks the whole song and allocates, and MIDI is
+				// read inside card routines and song swaps. slowRoutine() runs it once the card is free.
+				pendingMorphCapture = true;
 				break;
 
 			case GlobalMIDICommand::TEMP_HOLD:
@@ -3250,7 +3267,7 @@ bool PlaybackHandler::tryGlobalMIDICommands(MIDICable& cable, int32_t channel, i
 			case GlobalMIDICommand::DICE:
 				// Momentary, and deliberately with no note-off half: a roll is an instant, not a
 				// state you hold. Nothing in tryGlobalMIDICommandsOff answers for this one.
-				currentSong->rollSpiceDice();
+				pendingDiceRoll = true; // review MIO-4: run from slowRoutine(), like MORPH_CAPTURE above
 				break;
 
 			// case GlobalMIDICommand::TAP:

@@ -219,7 +219,10 @@ renderEnvelope:
 
 	// Audio arriving over USB as this track's input, rendered through the track like a line input. Reading it here
 	// also takes that pair off the song's own mix, which is summed later.
-	if (modeAllowsMonitoring() && modelStack->song->isOutputActiveInArrangement(this)
+	// Review SNG-2: only the current song monitors its inputs. A song still ringing out after a song change (song-change
+	// tails) keeps its effects tails but must not keep passing live input or a USB return through them.
+	const bool mayMonitor = modelStack->song == currentSong;
+	if (mayMonitor && modeAllowsMonitoring() && modelStack->song->isOutputActiveInArrangement(this)
 	    && isUsbReturnInput(inputChannel)) {
 		rendered = true;
 		const uint32_t monoChannel = usbReturnMonoChannelOf(inputChannel);
@@ -237,8 +240,8 @@ renderEnvelope:
 	// add in the monitored audio if in sampler or looper mode. Suppress until the codec ADC has settled after
 	// power-on, then fade it in (issue #4517) - otherwise its power-on transient gets passed straight through to the
 	// output.
-	else if (monitoring_gain_end != 0 && modeAllowsMonitoring() && modelStack->song->isOutputActiveInArrangement(this)
-	         && inputChannel != AudioInputChannel::SPECIFIC_OUTPUT) {
+	else if (mayMonitor && monitoring_gain_end != 0 && modeAllowsMonitoring()
+	         && modelStack->song->isOutputActiveInArrangement(this) && inputChannel != AudioInputChannel::SPECIFIC_OUTPUT) {
 		rendered = true;
 		int32_t const* __restrict__ input_ptr = (int32_t const*)AudioEngine::i2sRXBufferPos;
 

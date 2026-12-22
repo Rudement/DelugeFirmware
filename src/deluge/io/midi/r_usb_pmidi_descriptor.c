@@ -639,6 +639,12 @@ void usbDescriptorChooseLayout(uint8_t audio)
     usbAudioInDescriptor = 1;
     if (audio)
     {
+        /* Review MIO-1: the audio layout reports a different device release number, so Windows treats it as a
+         * different device from the MIDI-only one and doesn't reuse the cached setup after the USB Audio switch is
+         * flipped (missing or renamed ports). The MIDI-only layout stays byte-identical to stock. Windows detects
+         * the Deluge afresh once, the first time each layout is seen. */
+        g_midi_device[12] = (uint8_t)((USB_RELEASE + 1) & 0xff);
+        g_midi_device[13] = (uint8_t)(((USB_RELEASE + 1) >> 8) & 0xff);
         return;
     }
 

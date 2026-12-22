@@ -48,6 +48,7 @@
 #include "model/settings/runtime_feature_settings.h"
 #include "model/drum/midi_drum.h"
 #include "gui/views/instrument_clip_view.h"
+#include "model/song/clip_iterators.h"
 #include "model/song/song.h"
 #include "model/song/track_link.h"
 #include "modulation/arpeggiator.h"
@@ -81,7 +82,12 @@
 
 #include "playback/mode/playback_mode.h"
 
+
 namespace params = deluge::modulation::params;
+
+// Review DSP-1: see "lastSelectedParamMap" below.
+static bool sParamMapSeen = false;
+static bool sParamSelectionValid = false;
 
 // Supplying song is optional, and basically only for the purpose of setting yScroll according to root note
 InstrumentClip::InstrumentClip(Song* song) : Clip(ClipType::INSTRUMENT), noteRows() {
@@ -787,6 +793,7 @@ struct StrumQueueEntry {
 	int32_t ticksTilDue;
 	uint32_t sampleSyncLength;
 	int32_t ticksLate;
+	int32_t notePos; ///< review MFX-6: the note's step position, which Stochastic and Spread Octave key their dice on
 	uint8_t velocity;
 };
 
@@ -856,6 +863,7 @@ bool InstrumentClip::strumQueueNote(int32_t noteRowId, PendingNoteOn const* sour
 	entry.ticksTilDue = ticksTilDue;
 	entry.sampleSyncLength = source->sampleSyncLength;
 	entry.ticksLate = source->ticksLate;
+	entry.notePos = source->notePos;
 	entry.velocity = velocity;
 	return true;
 }
@@ -1027,7 +1035,7 @@ void InstrumentClip::strumDrainDue(ModelStackWithTimelineCounter* modelStack) {
 		pending.noteRow = noteRow;
 		pending.noteRowId = noteRowId;
 		pending.sampleSyncLength = strumDue[i].sampleSyncLength;
-		pending.notePos = 0;
+		pending.notePos = strumDue[i].notePos; // review MFX-6: was 0, so every strummed note rolled step 0's dice
 		pending.ticksLate = strumDue[i].ticksLate;
 		pending.probability = kNumProbabilityValues;
 		pending.velocity = strumDue[i].velocity;
@@ -1525,6 +1533,9 @@ void InstrumentClip::refreshNoteRowSolo(ModelStackWithTimelineCounter* modelStac
 		bool wasSilent = (row == changedRow) ? changedRowWasSilent : row->isSilent();
 		row->soloSilenced = anySoloing && !row->soloing;
 		bool nowSilent = row->isSilent();
+		if (!wasSilent && nowSilent) {
+			row->fadeOutEndlessElixir(); // review ELX-1: soloing another row silences an endless Elixir hit too
+		}
 		if (!playing || wasSilent == nowSilent) {
 			continue;
 		}
@@ -2990,6 +3001,7 @@ void InstrumentClip::writeDataToFile(Serializer& writer, Song* song) {
 		writer.writeAttribute("onAutomationInstrumentClipView", 1);
 	}
 	if (lastSelectedParamID != params::kNoParamID) {
+		writer.writeAttribute("lastSelectedParamMap", 1); // review DSP-1: this firmware's param numbering
 		writer.writeAttribute("lastSelectedParamID", lastSelectedParamID);
 		writer.writeAttribute("lastSelectedParamKind", util::to_underlying(lastSelectedParamKind));
 		writer.writeAttribute("lastSelectedParamShortcutX", lastSelectedParamShortcutX);
@@ -3359,24 +3371,53 @@ someError:
 			onAutomationClipView = reader.readTagOrAttributeValueInt();
 		}
 
+		// Review DSP-1: the saved selection is a raw param number, and George's added params shifted the numbering.
+		// Only a file saved with this numbering ("lastSelectedParamMap", written just before) keeps its selection;
+		// one from stock or an older build opens the automation editor on the overview instead of a wrong lane.
+		else if (!strcmp(tagName, "lastSelectedParamMap")) {
+			sParamMapSeen = reader.readTagOrAttributeValueInt() == 1;
+		}
 		else if (!strcmp(tagName, "lastSelectedParamID")) {
-			lastSelectedParamID = reader.readTagOrAttributeValueInt();
+			const int32_t savedParamId = reader.readTagOrAttributeValueInt();
+			lastSelectedParamID = sParamMapSeen ? savedParamId : params::kNoParamID;
+			sParamSelectionValid = sParamMapSeen;
+			sParamMapSeen = false;
 		}
 
 		else if (!strcmp(tagName, "lastSelectedParamKind")) {
-			lastSelectedParamKind = static_cast<params::Kind>(reader.readTagOrAttributeValueInt());
+			{
+				const auto v = static_cast<params::Kind>(reader.readTagOrAttributeValueInt());
+				if (sParamSelectionValid) {
+					lastSelectedParamKind = v;
+				}
+			}
 		}
 
 		else if (!strcmp(tagName, "lastSelectedParamShortcutX")) {
-			lastSelectedParamShortcutX = reader.readTagOrAttributeValueInt();
+			{
+				const auto v = reader.readTagOrAttributeValueInt();
+				if (sParamSelectionValid) {
+					lastSelectedParamShortcutX = v;
+				}
+			}
 		}
 
 		else if (!strcmp(tagName, "lastSelectedParamShortcutY")) {
-			lastSelectedParamShortcutY = reader.readTagOrAttributeValueInt();
+			{
+				const auto v = reader.readTagOrAttributeValueInt();
+				if (sParamSelectionValid) {
+					lastSelectedParamShortcutY = v;
+				}
+			}
 		}
 
 		else if (!strcmp(tagName, "lastSelectedParamArrayPosition")) {
-			lastSelectedParamArrayPosition = reader.readTagOrAttributeValueInt();
+			{
+				const auto v = reader.readTagOrAttributeValueInt();
+				if (sParamSelectionValid) {
+					lastSelectedParamArrayPosition = v;
+				}
+			}
 		}
 
 		else if (!strcmp(tagName, "lastSelectedInstrumentType")) {
@@ -4154,6 +4195,19 @@ useRootNote:
 	}
 }
 
+namespace {
+// Whether any Clip other than `clip` (of the same Kit) has a NoteRow for the Drum
+bool drumIsUsedByAnotherClipOf(Song* song, InstrumentClip* clip, Drum* drum) {
+	for (Clip* other : AllClips::everywhere(song)) {
+		if (other != clip && other->output == clip->output
+		    && static_cast<InstrumentClip*>(other)->getNoteRowForDrum(drum) != nullptr) {
+			return true;
+		}
+	}
+	return false;
+}
+} // namespace
+
 // Returns whether whole Clip should be deleted
 bool InstrumentClip::deleteSoundsWhichWontSound(Song* song) {
 
@@ -4179,10 +4233,10 @@ bool InstrumentClip::deleteSoundsWhichWontSound(Song* song) {
 				// effect. Thanks
 
 				// We'd ultimately love to just delete the Drum. But beware that multiple NoteRows in different Clips
-				// may have the same Drum. We used to just delete it, leading to a crash sometimes! Now, if we just do
-				// this for the active Clip, it should be ok right, cos no other Clip is going to be doing anything on
-				// its NoteRow?
-				if (clipIsActive && noteRow->drum) {
+				// may have the same Drum. We used to just delete it, leading to a crash sometimes! Now we only do this
+				// for the active Clip - but other Clips of this Kit can survive Song::deleteSoundsWhichWontSound()
+				// (e.g. the one the view is showing), so also check that none of them has a NoteRow for the Drum.
+				if (clipIsActive && noteRow->drum && !drumIsUsedByAnotherClipOf(song, this, noteRow->drum)) {
 
 					// Voices must not outlive their Sound - kill any before it's deallocated below, in all builds
 					if (noteRow->drum->type == DrumType::SOUND
@@ -4228,6 +4282,13 @@ void InstrumentClip::deleteNoteRow(ModelStackWithTimelineCounter* modelStack, in
 	ModelStackWithNoteRow* modelStackWithNoteRow = modelStack->addNoteRow(getNoteRowId(noteRow, noteRowIndex), noteRow);
 
 	noteRow->stopCurrentlyPlayingNote(modelStackWithNoteRow);
+
+	// Review MFX-4: a note-off Gate, Delay or Retrig still owes this row goes out now. Once the row lets go of its
+	// drum, nothing ticks the drum's MIDI FX again, so a kit MIDI row's synth held the note until Stop (or, after a
+	// save, until a MIDI panic).
+	if (noteRow->drum != nullptr) {
+		noteRow->drum->flushMidiFx();
+	}
 
 	Kit* kit = (Kit*)output;
 	kit->removeDrumFromKitArpeggiator(noteRowIndex);
@@ -4624,7 +4685,8 @@ bool InstrumentClip::isScrollWithinRange(int32_t scrollAmount, int32_t newYNote)
 	}
 
 	else if (output->type == OutputType::CV) {
-		int32_t newVoltage = cvEngine.calculateVoltage(newYNote, ((CVInstrument*)output)->getChannel());
+		// getChannel() is 2 in "both" mode, which isn't a CV channel; pitch is on getPitchChannel()
+		int32_t newVoltage = cvEngine.calculateVoltage(newYNote, ((CVInstrument*)output)->getPitchChannel());
 		if (scrollAmount >= 0) {
 			if (newVoltage >= 65536 && newYNote > getTopYNote()) {
 				return false;
@@ -5684,7 +5746,7 @@ void InstrumentClip::recordNoteOff(ModelStackWithNoteRow* modelStack, int32_t ve
 void InstrumentClip::yDisplayNoLongerAuditioning(int32_t yDisplay, Song* song) {
 	if (output->type == OutputType::KIT) {
 		int32_t noteRowIndex = yDisplay + yScroll;
-		if (noteRowIndex >= 0 && noteRowIndex <= noteRows.getNumElements()) {
+		if (noteRowIndex >= 0 && noteRowIndex < noteRows.getNumElements()) {
 			NoteRow* noteRow = noteRows.getElement(noteRowIndex);
 			if (noteRow->drum) {
 				noteRow->drum->auditioned = false;

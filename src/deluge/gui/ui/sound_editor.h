@@ -55,6 +55,10 @@ enum class RangeEdit : uint8_t;
 
 class SoundEditor final : public UI {
 public:
+	/// Whether the open menu edits a kit's global stuff rather than its selected drum. setup() decides it, so the
+	/// menu shown and what it edits always agree (1.3.1). Public for George's Track Edit (model/song/track_link.cpp),
+	/// which opens the menu from song view and resets it when the menu or the mode is left.
+	bool setupKitGlobalFXMenu;
 	SoundEditor();
 	bool opened() override;
 	void focusRegained() override;
@@ -150,16 +154,24 @@ public:
 	/// (the LFO / envelope grids), else nullptr.
 	const char* knobLayerTitle();
 	bool canSeeViewUnderneath() override { return true; }
-	bool setup(Clip* clip = nullptr, const MenuItem* item = nullptr, int32_t sourceIndex = 0);
+	/// What a kit's menu edits: the kit's global stuff, or its selected drum
+	enum class KitTarget {
+		/// AFFECT ENTIRE decides, as it is now - unless the sound editor is open, when it keeps what it edits
+		FROM_AFFECT_ENTIRE,
+		KIT,
+		DRUM,
+	};
+	bool setup(Clip* clip = nullptr, const MenuItem* item = nullptr, int32_t sourceIndex = 0,
+	           KitTarget kitTarget = KitTarget::FROM_AFFECT_ENTIRE);
 	void enterOrUpdateSoundEditor(bool on);
 	void blinkShortcut();
 	ActionResult potentialShortcutPadAction(int32_t x, int32_t y, bool on);
 	bool editingReverbSidechain();
 	MenuItem* getCurrentMenuItem();
 	bool inSettingsMenu();
-	bool setupKitGlobalFXMenu;
 	ActionResult exitUI() override { return exitCompletely(); };
 	ActionResult exitCompletely();
+	bool editTargetStillThere();
 	void goUpOneLevel();
 	void enterSubmenu(MenuItem* newItem, MenuItem* navigatedBackwardFrom = nullptr);
 	bool pcReceivedForMidiLearn(MIDICable& cable, int32_t channel, int32_t program) override;
@@ -206,6 +218,10 @@ public:
 private:
 	/// The select encoder's work. `direct`, when given, is edited in place of the current menu item.
 	void doSelectEncoderAction(int32_t offset, MenuItem* direct);
+	/// Whether a kit's menu would edit the kit's global stuff: what the open menu edits, or, with the sound editor
+	/// closed, what AFFECT ENTIRE says
+	bool wouldEditKitAffectEntire();
+
 	/// Setup shortcut blinking by finding the given menu item in the provided item map
 	void setupShortcutsBlinkFromTable(MenuItem const* currentItem,
 	                                  MenuItem const* const items[kDisplayWidth][kDisplayHeight]);

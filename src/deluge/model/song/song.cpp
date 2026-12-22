@@ -83,6 +83,10 @@ extern "C" {}
 
 namespace params = deluge::modulation::params;
 
+// Review DSP-1: see "lastSelectedParamMap" below.
+static bool sParamMapSeen = false;
+static bool sParamSelectionValid = false;
+
 /// Do not call in static/global constructors, song won't exist yet
 Clip* getCurrentClip() {
 	return currentSong->getCurrentClip();
@@ -258,6 +262,7 @@ Song::~Song() {
 #include "gui/menu_item/key_range.h"
 #include "hid/hid_sysex.h" // Chroma: broadcast global key/scale to the CT/host on any change (all layouts)
 #include "timers_interrupts/timers_interrupts.h"
+
 extern gui::menu_item::IntegerRange defaultTempoMenu;
 extern gui::menu_item::IntegerRange defaultSwingAmountMenu;
 extern gui::menu_item::KeyRange defaultKeyMenu;
@@ -1300,6 +1305,7 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("activeModFunction", globalEffectable.modKnobMode);
 
 	if (lastSelectedParamID != params::kNoParamID) {
+		writer.writeAttribute("lastSelectedParamMap", 1); // review DSP-1: this firmware's param numbering
 		writer.writeAttribute("lastSelectedParamID", lastSelectedParamID);
 		writer.writeAttribute("lastSelectedParamKind", util::to_underlying(lastSelectedParamKind));
 		writer.writeAttribute("lastSelectedParamShortcutX", lastSelectedParamShortcutX);
@@ -1824,28 +1830,58 @@ unknownTag:
 				reader.exitTag("affectEntire");
 			}
 
+			// Review DSP-1: the saved selection is a raw param number, and George's added params shifted the numbering.
+			// Only a file saved with this numbering ("lastSelectedParamMap", written just before) keeps its selection;
+			// one from stock or an older build opens the automation editor on the overview instead of a wrong lane.
+			else if (!strcmp(tagName, "lastSelectedParamMap")) {
+				sParamMapSeen = reader.readTagOrAttributeValueInt() == 1;
+				reader.exitTag("lastSelectedParamMap");
+			}
 			else if (!strcmp(tagName, "lastSelectedParamID")) {
-				lastSelectedParamID = reader.readTagOrAttributeValueInt();
+				const int32_t savedParamId = reader.readTagOrAttributeValueInt();
+			lastSelectedParamID = sParamMapSeen ? savedParamId : params::kNoParamID;
+				sParamSelectionValid = sParamMapSeen;
+				sParamMapSeen = false;
 				reader.exitTag("lastSelectedParamID");
 			}
 
 			else if (!strcmp(tagName, "lastSelectedParamKind")) {
-				lastSelectedParamKind = static_cast<params::Kind>(reader.readTagOrAttributeValueInt());
+				{
+				const auto v = static_cast<params::Kind>(reader.readTagOrAttributeValueInt());
+				if (sParamSelectionValid) {
+					lastSelectedParamKind = v;
+				}
+			}
 				reader.exitTag("lastSelectedParamKind");
 			}
 
 			else if (!strcmp(tagName, "lastSelectedParamShortcutX")) {
-				lastSelectedParamShortcutX = reader.readTagOrAttributeValueInt();
+				{
+				const auto v = reader.readTagOrAttributeValueInt();
+				if (sParamSelectionValid) {
+					lastSelectedParamShortcutX = v;
+				}
+			}
 				reader.exitTag("lastSelectedParamShortcutX");
 			}
 
 			else if (!strcmp(tagName, "lastSelectedParamShortcutY")) {
-				lastSelectedParamShortcutY = reader.readTagOrAttributeValueInt();
+				{
+				const auto v = reader.readTagOrAttributeValueInt();
+				if (sParamSelectionValid) {
+					lastSelectedParamShortcutY = v;
+				}
+			}
 				reader.exitTag("lastSelectedParamShortcutY");
 			}
 
 			else if (!strcmp(tagName, "lastSelectedParamArrayPosition")) {
-				lastSelectedParamArrayPosition = reader.readTagOrAttributeValueInt();
+				{
+				const auto v = reader.readTagOrAttributeValueInt();
+				if (sParamSelectionValid) {
+					lastSelectedParamArrayPosition = v;
+				}
+			}
 				reader.exitTag("lastSelectedParamArrayPosition");
 			}
 
@@ -3826,6 +3862,7 @@ void Song::deleteOutput(Output* output) {
 	}
 
 	output->deleteBackedUpParamManagers(this);
+	Browser::forgetOutput(output);
 	void* toDealloc = dynamic_cast<void*>(output);
 	output->~Output();
 	delugeDealloc(toDealloc);
@@ -5030,8 +5067,14 @@ bool Song::shouldOldOutputBeReplaced(Clip* clip, Availability* availabilityRequi
 	}
 }
 
-Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset) {
+Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset, Clip* displayClip) {
 	if (output->type == OutputType::AUDIO) {
+		return output;
+	}
+
+	// A track routed to transpose stays there until transpose is turned off in its clip's Actions menu (#5356)
+	if (output->type == OutputType::MIDI_OUT && ((NonAudioInstrument*)output)->getChannel() == MIDI_CHANNEL_TRANSPOSE) {
+		display->displayPopup(l10n::get(l10n::String::STRING_FOR_TRANSPOSE));
 		return output;
 	}
 
@@ -5131,13 +5174,13 @@ Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset
 			((MIDIInstrument*)oldNonAudioInstrument)->channelSuffix = newChannelSuffix;
 		}
 
-		view.displayOutputName(oldNonAudioInstrument);
+		view.displayOutputName(oldNonAudioInstrument, true, displayClip);
 	}
 
 	// Or if we're on a Kit or Synth...
 	else {
-		PresetNavigationResult results =
-		    loadInstrumentPresetUI.doPresetNavigation(offset, oldInstrument, Availability::INSTRUMENT_UNUSED, true);
+		PresetNavigationResult results = loadInstrumentPresetUI.doPresetNavigation(
+		    offset, oldInstrument, Availability::INSTRUMENT_UNUSED, true, displayClip);
 		if (results.error == Error::NO_ERROR_BUT_GET_OUT) {
 removeWorkingAnimationAndGetOut:
 			if (display->haveOLED()) {

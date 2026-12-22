@@ -29,6 +29,7 @@ namespace deluge::gui::menu_item {
 
 class DxCartridge final : public MenuItem {
 public:
+	bool knobLayerAllowed() override { return false; } // rebuilds the sound: not from the E16
 	using MenuItem::MenuItem;
 	DxCartridge(l10n::String newName) : MenuItem(newName), pd(nullptr) {}
 	void beginSession(MenuItem* navigatedBackwardFrom) override;

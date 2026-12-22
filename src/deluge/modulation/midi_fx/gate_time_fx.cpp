@@ -227,7 +227,13 @@ int32_t GateTimeFx::tick(const MidiFxContext& context, uint32_t clipCurrentPos, 
 	// this very tick - at the loop point itself when this is a rewind - so nothing has elapsed for
 	// them. Charging them the gap since the last visit cut every gate short by that gap, and at
 	// the loop point the downbeat note's gate fired the instant it started (review 2.3).
-	const bool fireEverything = rewound;
+	//
+	// With the song's tick count (playback), elapsed time is right across a loop point, so a note
+	// whose longer gate runs past the loop end keeps its full length and is released when its time
+	// is up; a same-pitch note starting at the loop point releases it first (below). Firing
+	// everything at the loop point cut those notes there, every pass (review MFX-1). Without a song
+	// tick (tests, no clock) a loop point still releases everything, as before.
+	const bool fireEverything = rewound && context.songTick < 0;
 
 	// Start at the first free slot, not at zero. With the arp on this instruction may already
 	// carry the arp's own note-offs, and overwriting them would strand arpeggiated notes. The

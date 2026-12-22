@@ -264,13 +264,41 @@ void SampleBrowser::currentFileChanged(int32_t movementDirection) {
 }
 
 void SampleBrowser::exitAndNeverDeleteDrum() {
+	clearMenuHeadingTo();
 	display->setNextTransitionDirection(-1);
 	close();
+}
+
+void SampleBrowser::exitToMenuHeadingTo() {
+	menu_item::HorizontalMenu* parentMenu = parentMenuHeadingTo;
+	MenuItem* menuItem = menuItemHeadingTo;
+	exitAndNeverDeleteDrum();
+	openMenuHeadingTo(parentMenu, menuItem);
+}
+
+void SampleBrowser::openMenuHeadingTo(menu_item::HorizontalMenu* parentMenu, MenuItem* menuItem) {
+	// A HorizontalMenuGroup can't be drawn as a vertical menu, so only go there if it'll render horizontally
+	if (menuItem != nullptr && parentMenu != nullptr
+	    && parentMenu->renderingStyle() == menu_item::Submenu::HORIZONTAL) {
+		if (isUIOpen(&soundEditor)) {
+			closeUI(&soundEditor);
+		}
+
+		parentMenu->focusChild(menuItem);
+		// The browser only opens from a sound's file selector, so this goes back to a drum's menu - or a synth's,
+		// for which this changes nothing. The sound editor was closed just above, so AFFECT ENTIRE would otherwise
+		// decide again, and might pick the kit's.
+		soundEditor.setup(getCurrentClip(), parentMenu, 0, SoundEditor::KitTarget::DRUM);
+		soundEditor.enterOrUpdateSoundEditor(true);
+	}
 }
 
 // Will "delete drum if possible".
 void SampleBrowser::exitAction() {
 	UI* redrawUI = nullptr;
+
+	// No file was chosen, so don't jump to the horizontal menu next time a file is chosen from some other route
+	clearMenuHeadingTo();
 
 	display->setNextTransitionDirection(-1);
 	if (!isUIOpen(&soundEditor)) {
@@ -376,6 +404,7 @@ void SampleBrowser::enterKeyPress() {
 
 		if (error != Error::NONE) {
 			display->displayError(error);
+			clearMenuHeadingTo();
 			close(); // Don't use goBackToSoundEditor() because that would do a left-scroll
 		}
 	}
@@ -1164,21 +1193,7 @@ doLoadAsSample:
 	}
 
 	if (!loadWithoutExiting) {
-		exitAndNeverDeleteDrum();
-
-		if (menuItemHeadingTo != nullptr && parentMenuHeadingTo != nullptr) {
-			if (isUIOpen(&soundEditor)) {
-				closeUI(&soundEditor);
-			}
-
-			parentMenuHeadingTo->focusChild(menuItemHeadingTo);
-			soundEditor.setup(getCurrentClip(), parentMenuHeadingTo);
-			soundEditor.enterOrUpdateSoundEditor(true);
-
-			parentMenuHeadingTo = nullptr;
-			menuItemHeadingTo = nullptr;
-		}
-
+		exitToMenuHeadingTo();
 		uiNeedsRendering(&audioClipView);
 		display->removeWorkingAnimation();
 	}

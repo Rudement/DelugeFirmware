@@ -166,7 +166,7 @@ Setting menuShortcutOverlay(RuntimeFeatureSettingType::ShortcutOverlay);
 SettingToggle menuKitSplit(RuntimeFeatureSettingType::KitSplit);
 SettingToggle menuFourBandEq(RuntimeFeatureSettingType::FourBandEq);
 SettingToggle menuEnablePlaitsEngine(RuntimeFeatureSettingType::EnablePlaitsEngine);
-SettingToggle menuEnableElixirDrums(RuntimeFeatureSettingType::EnableElixirDrums);
+HiddenSettingToggle menuEnableElixirDrums(RuntimeFeatureSettingType::EnableElixirDrums); // withheld from the public build 2026-12-22: Elixir Drums
 SettingToggle menuEnableCloudsFX(RuntimeFeatureSettingType::EnableCloudsFX);
 SettingToggle menuEnableGristleizer(RuntimeFeatureSettingType::EnableGristleizer);
 SettingToggle menuEnableSear(RuntimeFeatureSettingType::EnableSear);
@@ -188,14 +188,14 @@ MidiFollowGridLockToggle menuMidiFollowGridLock(RuntimeFeatureSettingType::MidiF
 SettingToggle menuReverbFilterHz(RuntimeFeatureSettingType::ReverbFilterHz);
 SettingToggle menuGroove(RuntimeFeatureSettingType::Groove);
 SettingToggle menuKitRepeat(RuntimeFeatureSettingType::KitRepeat);
-SettingToggle menuElixirAeFree(RuntimeFeatureSettingType::ElixirAeFree);
+HiddenSettingToggle menuElixirAeFree(RuntimeFeatureSettingType::ElixirAeFree); // withheld with Elixir Drums
 SettingToggle menuKnobLayer(RuntimeFeatureSettingType::KnobLayer);
 SettingToggle menuMidiRowKnobs(RuntimeFeatureSettingType::MidiRowKnobs);
 Setting menuSongTails(RuntimeFeatureSettingType::SongTails);
 SettingToggle menuHarmonicLayout(RuntimeFeatureSettingType::HarmonicLayout);
 SettingToggle menuChordNames(RuntimeFeatureSettingType::ChordNames);
 SettingToggle menuKitRowSolo(RuntimeFeatureSettingType::KitRowSolo);
-SettingToggle menuAlteredNoteShading(RuntimeFeatureSettingType::AlteredNoteShading);
+Setting menuAlteredNoteShading(RuntimeFeatureSettingType::AlteredNoteShading); // Off / Yellow / Pale (A1)
 SettingToggle menuTrackEdit(RuntimeFeatureSettingType::TrackEdit);
 UsbAudioToggle menuUsbAudio{l10n::String::STRING_FOR_USB_AUDIO, l10n::String::STRING_FOR_USB_AUDIO};
 

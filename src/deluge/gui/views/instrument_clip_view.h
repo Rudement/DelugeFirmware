@@ -169,7 +169,8 @@ public:
 	void potentiallyRefreshNoteRowMenu();
 	bool startAuditioningRow(int32_t velocity, int32_t yDisplay, bool shiftButtonDown, bool isKit,
 	                         NoteRow* noteRowOnActiveClip, Drum* drum, bool displayNoteCode = true);
-	void finishAuditioningRow(int32_t yDisplay, ModelStackWithNoteRow* modelStack, NoteRow* noteRowOnActiveClip);
+	void finishAuditioningRow(int32_t yDisplay, ModelStackWithNoteRow* modelStack, NoteRow* noteRowOnActiveClip,
+	                          bool changeRowSelection = true);
 	void enterScaleMode(uint8_t yDisplay = 255);
 	void exitScaleMode();
 	void drawMuteSquare(NoteRow* thisNoteRow, RGB thisImage[], uint8_t thisOccupancyMask[]);
@@ -377,6 +378,9 @@ public:
 
 	// public for velocity keyboard view to access
 	void enterDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording = false);
+	/// The drum creator's first part: gives the row a new drum and sets the sound editor up for it, before the
+	/// browser or the audio recorder opens. False if it couldn't
+	bool setUpDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording = false);
 
 	ModControllableAudio* getModControllableAudioOrNone() override;
 

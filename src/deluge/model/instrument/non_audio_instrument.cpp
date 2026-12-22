@@ -99,11 +99,12 @@ void NonAudioInstrument::sendNote(ModelStackWithThreeMainThings* modelStack, boo
 		// Note-event seam. After the arp, before the dispatch, arp on or off.
 		const bool keepNote = runMidiFxOnNoteEvent(instruction);
 
-		// The original code processed only note-ons on this path, so any note-offs the arp returned alongside a
-		// note-on are still dropped. Fix #31: but a note-off the MIDI FX chain added - Gate Time releasing an earlier
-		// held note of the same pitch - goes out first, on a MIDI track. Gear that stacks same-key note-ons kept the
-		// extra note on otherwise. CV can't stack notes, so CV is left as it was.
-		if (arpGaveNoOffs && type == OutputType::MIDI_OUT) {
+		// Note-offs go out before the note-ons. 1.3.1 (#5255): when the arp switches off a note that was already
+		// sounding, that note-off is sent first, on MIDI and CV alike. Fix #31: a note-off the MIDI FX chain added -
+		// Gate Time releasing an earlier held note of the same pitch - also goes out first on a MIDI track, even when
+		// the arp gave none; gear that stacks same-key note-ons kept the extra note on otherwise. On CV with no arp
+		// note-off, nothing is sent here, as before (CV can't stack notes).
+		if (!arpGaveNoOffs || type == OutputType::MIDI_OUT) {
 			dispatchArpNoteOffs(instruction, kDefaultLiftValue);
 		}
 		if (!keepNote) {

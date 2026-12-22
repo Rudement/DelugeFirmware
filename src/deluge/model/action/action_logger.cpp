@@ -50,8 +50,16 @@
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "util/functions.h"
+#include <algorithm>
 #include <new>
 #include <string.h>
+
+namespace {
+// Whether the arranger's automation view, on the song's parameters, is the root view, rather than a clip's.
+bool arrangersAutomationViewIsRoot() {
+	return getRootUI() == &automationView && automationView.onArrangerView;
+}
+} // namespace
 
 ActionLogger actionLogger{};
 
@@ -137,7 +145,7 @@ Action* ActionLogger::getNewAction(ActionType newActionType, ActionAddition addT
 	// See if we can add to an existing action...
 	else if (addToExistingIfPossible != ActionAddition::NOT_ALLOWED && firstAction[BEFORE]
 	         && firstAction[BEFORE]->openForAdditions && firstAction[BEFORE]->type == newActionType
-	         && firstAction[BEFORE]->view == getCurrentUI()
+	         && firstAction[BEFORE]->view == getRootUI()
 	         && (addToExistingIfPossible == ActionAddition::ALLOWED
 	             || firstAction[BEFORE]->creationTime == AudioEngine::audioSampleTimer)) {
 		newAction = firstAction[BEFORE];
@@ -194,7 +202,10 @@ Action* ActionLogger::getNewAction(ActionType newActionType, ActionAddition addT
 		newAction->xZoomClip[BEFORE] = currentSong->xZoom[NAVIGATION_CLIP];
 
 		newAction->yScrollArranger[BEFORE] = currentSong->arrangementYScroll;
-		newAction->xScrollArranger[BEFORE] = currentSong->xScroll[NAVIGATION_ARRANGEMENT];
+		// An instance dragged left past the arrangement's start scrolls the arranger to before it until the pad is
+		// released, which scrolls back to the start (ArrangerView::setNoSubMode()). The scroll an undo or redo returns
+		// to is the one the arranger settles on, never before the start, where a pad would make an instance.
+		newAction->xScrollArranger[BEFORE] = std::max(currentSong->xScroll[NAVIGATION_ARRANGEMENT], int32_t{0});
 		newAction->xZoomArranger[BEFORE] = currentSong->xZoom[NAVIGATION_ARRANGEMENT];
 
 		newAction->modeNotes[BEFORE] = currentSong->key.modeNotes;
@@ -204,7 +215,8 @@ Action* ActionLogger::getNewAction(ActionType newActionType, ActionAddition addT
 		// newAction->modKnobModeSongView = currentSong->modKnobMode;
 		newAction->affectEntireSongView = currentSong->affectEntire;
 
-		newAction->view = getCurrentUI();
+		newAction->view = getRootUI();
+		newAction->viewIsArrangersAutomation = arrangersAutomationViewIsRoot();
 		newAction->currentClip = getCurrentClip();
 	}
 
@@ -243,7 +255,7 @@ void ActionLogger::updateAction(Action* newAction) {
 	newAction->xZoomClip[AFTER] = currentSong->xZoom[NAVIGATION_CLIP];
 
 	newAction->yScrollArranger[AFTER] = currentSong->arrangementYScroll;
-	newAction->xScrollArranger[AFTER] = currentSong->xScroll[NAVIGATION_ARRANGEMENT];
+	newAction->xScrollArranger[AFTER] = std::max(currentSong->xScroll[NAVIGATION_ARRANGEMENT], int32_t{0});
 	newAction->xZoomArranger[AFTER] = currentSong->xZoom[NAVIGATION_ARRANGEMENT];
 
 	newAction->modeNotes[AFTER] = currentSong->key.modeNotes;
@@ -356,11 +368,15 @@ bool ActionLogger::revert(TimeType time, bool updateVisually, bool doNavigation)
 
 	deleteLastActionIfEmpty();
 
+	if (deleteLogIfStale(time)) {
+		return false;
+	}
+
 	if (firstAction[time]) {
 		Action* toRevert = firstAction[time];
 
 		// If we're in a UI mode, and reverting this Action would mean changing UI, we have to disallow that.
-		if (toRevert->view != getCurrentUI() && !isNoUIModeActive()) {
+		if (toRevert->view != getRootUI() && !isNoUIModeActive()) {
 			return false;
 		}
 
@@ -391,6 +407,8 @@ enum class Animation {
 	ARRANGEMENT_TO_SESSION,
 	ENTER_AUTOMATION_VIEW,
 	EXIT_AUTOMATION_VIEW,
+	ENTER_ARRANGERS_AUTOMATION_VIEW,
+	EXIT_ARRANGERS_AUTOMATION_VIEW,
 };
 
 // doNavigation and updateVisually are only false when doing one of those undo-Clip-resize things as part of another
@@ -409,7 +427,8 @@ void ActionLogger::revertAction(Action* action, bool updateVisually, bool doNavi
 
 			// If user is in song view or arranger view, just stay in that UI.
 			if (getCurrentUI() == &arrangerView || getCurrentUI() == &sessionView) {
-				action->view = getCurrentUI();
+				action->view = getRootUI();
+				action->viewIsArrangersAutomation = arrangersAutomationViewIsRoot();
 
 				// If in arranger view, don't go scrolling anywhere - that'd just visually confuse things
 				if (getCurrentUI() == &arrangerView) {
@@ -420,10 +439,33 @@ void ActionLogger::revertAction(Action* action, bool updateVisually, bool doNavi
 
 		// We only want to display one animation
 
-		if (updateVisually) {
+		// A browser can undo its preview while still open. Restore the data underneath it without navigating
+		// away or treating the overlay as a TimelineView for scroll/zoom animations.
+		if (updateVisually && getCurrentUI() == getRootUI()) {
+			const bool inArrangersAutomation = arrangersAutomationViewIsRoot();
+
+			// The arranger's automation view belongs to the arranger, not to a clip. An action of another view undone
+			// or redone there goes where it would from the arranger, and an action of its own goes back to it.
+			if (action->viewIsArrangersAutomation && !inArrangersAutomation) {
+				whichAnimation = Animation::ENTER_ARRANGERS_AUTOMATION_VIEW;
+			}
+			else if (inArrangersAutomation && !action->viewIsArrangersAutomation) {
+				if (action->view == &arrangerView) {
+					whichAnimation = Animation::EXIT_ARRANGERS_AUTOMATION_VIEW;
+				}
+				else if (action->view == &sessionView) {
+					whichAnimation = Animation::ARRANGEMENT_TO_SESSION;
+				}
+				else {
+					whichAnimation = Animation::ARRANGEMENT_TO_CLIP_MINDER;
+				}
+			}
+			else if (inArrangersAutomation) {
+				// Its own action: stay, with no scroll or zoom of the clip's navigation
+			}
 
 			// Switching between session / arranger
-			if (action->view == &sessionView && getCurrentUI() == &arrangerView) {
+			else if (action->view == &sessionView && getCurrentUI() == &arrangerView) {
 				whichAnimation = Animation::ARRANGEMENT_TO_SESSION;
 			}
 			else if (action->view == &arrangerView && getCurrentUI() == &sessionView) {
@@ -639,6 +681,17 @@ currentClipSwitchedOver:
 		changeRootUI(&automationView);
 	}
 
+	else if (whichAnimation == Animation::ENTER_ARRANGERS_AUTOMATION_VIEW) {
+		// As the arranger's clip button opens it
+		automationView.onArrangerView = true;
+		changeRootUI(&automationView);
+	}
+
+	else if (whichAnimation == Animation::EXIT_ARRANGERS_AUTOMATION_VIEW) {
+		automationView.resetShortcutBlinking();
+		changeRootUI(&arrangerView);
+	}
+
 	else if (whichAnimation == Animation::EXIT_AUTOMATION_VIEW) {
 		automationView.resetShortcutBlinking();
 		if (getCurrentClip()->type == ClipType::INSTRUMENT) {
@@ -655,6 +708,10 @@ currentClipSwitchedOver:
 		}
 		else {
 			getCurrentUI()->focusRegained();
+			// if changing clips, the section / clip name may need to be refreshed on the display
+			if (display->haveOLED()) {
+				renderUIsForOled();
+			}
 			renderingNeededRegardlessOfUI(); // Didn't have this til March 2020, and stuff didn't update. Guess this is
 			                                 // just needed? Can't remember specifics just now
 		}
@@ -665,6 +722,11 @@ currentClipSwitchedOver:
 	}
 
 	else if (whichAnimation == Animation::ARRANGEMENT_TO_CLIP_MINDER) {
+		// From the arranger's automation view too: a clip's view is never the arranger's
+		if (arrangersAutomationViewIsRoot()) {
+			automationView.resetShortcutBlinking();
+			automationView.onArrangerView = false;
+		}
 		if (getCurrentClip()->type == ClipType::AUDIO) {
 			changeRootUI(&audioClipView);
 		}
@@ -684,6 +746,9 @@ currentClipSwitchedOver:
 	}
 
 	else if (whichAnimation == Animation::ARRANGEMENT_TO_SESSION) {
+		if (arrangersAutomationViewIsRoot()) {
+			automationView.resetShortcutBlinking();
+		}
 		changeRootUI(&sessionView);
 	}
 
@@ -704,7 +769,8 @@ currentClipSwitchedOver:
 			// If we're not animating away from this view (but something like scrolling sideways would be allowed)
 			if (whichAnimation != Animation::CLIP_MINDER_TO_SESSION
 			    && whichAnimation != Animation::CLIP_MINDER_TO_ARRANGEMENT) {
-				if (getCurrentClip()->type == ClipType::INSTRUMENT) {
+				// the arranger's shows the song's parameters, with no clip's colours, and maybe no current clip
+				if (!automationView.onArrangerView && getCurrentClip()->type == ClipType::INSTRUMENT) {
 					instrumentClipView.recalculateColours();
 				}
 				if (whichAnimation == Animation::NONE) {
@@ -797,6 +863,26 @@ void ActionLogger::deleteAllLogs() {
 	deleteLog(AFTER);
 }
 
+void ActionLogger::invalidateLogs() {
+	for (Action* newest : firstAction) {
+		if (newest != nullptr) {
+			// Everything older is behind this one in the list, so marking the newest covers them all
+			newest->stale = true;
+			newest->openForAdditions = false;
+		}
+	}
+}
+
+/// If the next Action to revert in this direction was invalidated, deletes it and everything older. Returns whether
+/// it did.
+bool ActionLogger::deleteLogIfStale(TimeType time) {
+	if (firstAction[time] == nullptr || !firstAction[time]->stale) {
+		return false;
+	}
+	deleteLog(time);
+	return true;
+}
+
 void ActionLogger::deleteLog(int32_t time) {
 	while (firstAction[time]) {
 		Action* toDelete = firstAction[time];
@@ -885,7 +971,9 @@ void ActionLogger::notifyClipRecordingAborted(Clip* clip) {
 	// If there's an Action which only recorded the beginning of this Clip recording, we don't want it anymore.
 	if (firstAction[BEFORE] && firstAction[BEFORE]->type == ActionType::RECORD) {
 		Consequence* firstConsequence = firstAction[BEFORE]->firstConsequence;
-		if (!firstConsequence->next && firstConsequence->type == Consequence::CLIP_BEGIN_LINEAR_RECORD) {
+		// A RECORD Action can have no Consequences (e.g. one just made for an unfinished auto-overdub)
+		if (firstConsequence && !firstConsequence->next
+		    && firstConsequence->type == Consequence::CLIP_BEGIN_LINEAR_RECORD) {
 			if (clip == ((ConsequenceClipBeginLinearRecord*)firstConsequence)->clip) {
 				deleteLastAction();
 			}
@@ -902,6 +990,10 @@ void ActionLogger::notifyClipRecordingAborted(Clip* clip) {
 bool ActionLogger::undoJustOneConsequencePerNoteRow(ModelStack* modelStack) {
 
 	bool revertedWholeAction = false;
+
+	if (deleteLogIfStale(BEFORE)) {
+		return false;
+	}
 
 	Consequence* firstConsequence = firstAction[BEFORE]->firstConsequence;
 	if (firstConsequence) { // Should always be true

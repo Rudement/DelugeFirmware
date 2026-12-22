@@ -47,7 +47,6 @@ String Browser::currentDir{};
 bool Browser::qwertyVisible;
 
 CStringArray Browser::fileItems{sizeof(FileItem)};
-Browser const* Browser::fileItemsOwner = nullptr;
 int32_t Browser::scrollPosVertical;
 int32_t Browser::fileIndexSelected;
 int32_t Browser::numCharsInPrefix;
@@ -128,7 +127,6 @@ void Browser::close() {
 void Browser::emptyFileItems() {
 
 	AudioEngine::logAction("emptyFileItems");
-	fileItemsOwner = nullptr;
 
 	for (int32_t i = 0; i < fileItems.getNumElements();) {
 		FileItem* item = (FileItem*)fileItems.getElementAddress(i);
@@ -144,6 +142,9 @@ void Browser::emptyFileItems() {
 	AudioEngine::logAction("emptyFileItems 2");
 
 	fileItems.empty();
+	// Nothing is left to select. A stale index would point past the end of the now-empty array, and
+	// getCurrentFileItem() has no bounds check.
+	fileIndexSelected = -1;
 
 	AudioEngine::logAction("emptyFileItems 3");
 }
@@ -284,7 +285,6 @@ Error Browser::readFileItemsForFolder(char const* filePrefixHere, bool allowFold
 	catalogSearchDirection = newCatalogSearchDirection;
 	maxNumFileItemsNow = newMaxNumFileItems;
 	filenameToStartSearchAt = filenameToStartAt;
-	fileItemsOwner = this;
 
 	while (true) {
 		AudioEngine::logAction("while loop");
@@ -984,8 +984,13 @@ void Browser::selectEncoderAction(int8_t offset) {
 				__builtin_unreachable();
 			}
 
+			// Prefix (at most 10 chars, "MidiDevice"), then an int32 (up to 11 chars with the sign - the slot goes
+			// negative if turned down far enough), then possibly 'A', then the terminator
 			int32_t filePrefixLength = strlen(filePrefix);
-			char searchString[16];
+			char searchString[32];
+			if (filePrefixLength > (int32_t)sizeof(searchString) - 13) {
+				filePrefixLength = sizeof(searchString) - 13;
+			}
 			memcpy(searchString, filePrefix, filePrefixLength);
 			char* searchStringNumbersStart = searchString + filePrefixLength;
 			intToString(thisSlot.slot, searchStringNumbersStart, 1);
@@ -1209,6 +1214,11 @@ doSearch:
 		if (!doneNewRead) {
 doNewRead:
 			doneNewRead = true;
+			// The re-read replaces fileItems, so remember which file was selected and find it again afterwards
+			String selectedBeforeRead;
+			if (fileIndexSelected >= 0 && fileIndexSelected < fileItems.getNumElements()) {
+				selectedBeforeRead.set(getCurrentFileItem()->displayName);
+			}
 			error = readFileItemsFromFolderAndMemory(
 			    currentSong, outputTypeToLoad, filePrefix, searchString.get(), NULL, true, Availability::ANY,
 			    CATALOG_SEARCH_BOTH); // This could probably actually be made to work with searching left only...
@@ -1217,6 +1227,13 @@ gotErrorAfterAllocating:
 				emptyFileItems();
 				goto gotError;
 				// TODO - need to close UI or something?
+			}
+			if (!selectedBeforeRead.isEmpty()) {
+				bool foundExact;
+				int32_t selectedIndex = fileItems.search(selectedBeforeRead.get(), &foundExact);
+				if (foundExact) {
+					fileIndexSelected = selectedIndex;
+				}
 			}
 			goto doSearch;
 		}
@@ -1566,6 +1583,17 @@ void Browser::displayText(bool blinkImmediately) {
 	}
 }
 
+// FileItems for presets that are loaded in the song (or hibernating) point at the Instrument, and the browser stays
+// open across things that can free it - e.g. a save into the slot of a hibernating Instrument deletes that Instrument.
+void Browser::forgetOutput(Output const* output) {
+	for (int32_t i = 0; i < fileItems.getNumElements(); i++) {
+		FileItem* item = (FileItem*)fileItems.getElementAddress(i);
+		if (item->instrument != nullptr && static_cast<Output const*>(item->instrument) == output) {
+			item->instrument = nullptr;
+		}
+	}
+}
+
 FileItem* Browser::getCurrentFileItem() {
 	if (fileIndexSelected == -1) {
 		return nullptr;
@@ -1623,13 +1651,15 @@ ActionResult Browser::padAction(int32_t x, int32_t y, int32_t on) {
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
 			if (Buttons::isShiftButtonPressed()) {
-				String filePath;
-				Error error = getCurrentFilePath(&filePath);
-				if (error != Error::NONE) {
-					display->displayPopup(l10n::get(l10n::String::STRING_FOR_ERROR_FILE_NOT_FOUND));
-				}
 				if (favouritesManager.isEmpty(x)) {
-					if (!getCurrentFileItem()->isFolder) {
+					// No file item when the folder is empty - getCurrentFilePath() needs one too
+					FileItem* currentFileItem = getCurrentFileItem();
+					if (currentFileItem && !currentFileItem->isFolder) {
+						String filePath;
+						Error error = getCurrentFilePath(&filePath);
+						if (error != Error::NONE) {
+							display->displayPopup(l10n::get(l10n::String::STRING_FOR_ERROR_FILE_NOT_FOUND));
+						}
 						favouritesManager.setFavourite(x, FavouritesManager::favouriteDefaultColor, filePath.get());
 						favouritesChanged();
 					}

@@ -34,6 +34,7 @@ FRESULT f_readdir_get_filepointer(DIR* dp,      /* Pointer to the open directory
 }
 
 class Instrument;
+class Output;
 class FileItem;
 class NumericLayerScrollingText;
 class Song;
@@ -67,6 +68,7 @@ public:
 	Browser();
 
 	void close();
+	bool isBrowser() final { return true; }
 	virtual Error getCurrentFilePath(String* path) = 0;
 	ActionResult buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) override;
 	ActionResult padAction(int32_t x, int32_t y, int32_t velocity) override;
@@ -77,6 +79,8 @@ public:
 	Error createFoldersRecursiveIfNotExists(const char* path);
 	void selectEncoderAction(int8_t offset) override;
 	static FileItem* getCurrentFileItem();
+	/// Clears FileItems' pointers to an Output that is about to be freed
+	static void forgetOutput(Output const* output);
 	Error readFileItemsForFolder(char const* filePrefixHere, bool allowFolders, char const** allowedFileExtensionsHere,
 	                             char const* filenameToStartAt, int32_t newMaxNumFileItems,
 	                             int32_t newCatalogSearchDirection = CATALOG_SEARCH_BOTH);
@@ -116,9 +120,6 @@ public:
 
 	static String currentDir;
 	static CStringArray fileItems;
-	/// The browser whose folder fileItems currently holds (every browser shares the one list), or nullptr when it is
-	/// empty. Compared only, never dereferenced. LoadSongUI checks it before stepping to the next song.
-	static Browser const* fileItemsOwner;
 	static int32_t numFileItemsDeletedAtStart;
 	static int32_t numFileItemsDeletedAtEnd;
 	// These hold the displayName of the boundary FileItem kept when we cull items off either end of the list to stay

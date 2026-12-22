@@ -74,6 +74,8 @@ bool considerShiftReleaseForSticky;
 bool considerCrossScreenReleaseForCrossScreenMode;
 
 bool buttonStates[NUM_BUTTON_COLS + 1][NUM_BUTTON_ROWS]; // The extra col is for "fake" buttons
+// When each button last went down (AudioEngine::audioSampleTimer), for releaseIfHeldLongerThan (#35).
+uint32_t buttonPressTimes[NUM_BUTTON_COLS + 1][NUM_BUTTON_ROWS];
 
 ActionResult buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) {
 	using namespace deluge::hid::button;
@@ -82,6 +84,9 @@ ActionResult buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) {
 	// function, and don't want to then be setting this after that later action, erasing what it set
 	auto xy = deluge::hid::button::toXY(b);
 	buttonStates[xy.x][xy.y] = on;
+	if (on) {
+		buttonPressTimes[xy.x][xy.y] = AudioEngine::audioSampleTimer;
+	}
 
 // This is a debug feature that allows us to output SYSEX debug logging button presses
 // See contributing.md for more information
@@ -298,6 +303,15 @@ void commandToggleShift(bool on) {
 			deluge::modulation::temp_hold::tempHold.end();
 		}
 	}
+}
+
+bool releaseIfHeldLongerThan(deluge::hid::Button b, uint32_t samples) {
+	auto xy = deluge::hid::button::toXY(b);
+	if (!buttonStates[xy.x][xy.y] || AudioEngine::audioSampleTimer - buttonPressTimes[xy.x][xy.y] <= samples) {
+		return false;
+	}
+	buttonStates[xy.x][xy.y] = false;
+	return true;
 }
 
 bool isButtonPressed(deluge::hid::Button b) {

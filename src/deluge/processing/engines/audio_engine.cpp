@@ -168,6 +168,15 @@ PLACE_SDRAM_BSS char sampleForPreviewMemory[sizeof(SoundDrum)];
 
 SampleRecorder* firstRecorder = nullptr;
 
+bool isSampleBeingRecorded(Sample const* sample) {
+	for (SampleRecorder* recorder = firstRecorder; recorder != nullptr; recorder = recorder->next) {
+		if (recorder->sample == sample) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Let's keep these grouped - the stuff we're gonna access regularly during audio rendering
 int32_t cpuDireness = 0;
 uint32_t timeDirenessChanged;
@@ -617,6 +626,9 @@ void routineWithClusterLoading(bool mayProcessUserActionsBetween) {
 		logAction("call runRoutine() from routineWithClusterLoading()");
 		runRoutine();
 	}
+
+	// The routine above may have queued MIDI for USB devices - keep it going out on time
+	MidiEngine::serviceUSBWhileBusy();
 }
 
 void runRoutine() {

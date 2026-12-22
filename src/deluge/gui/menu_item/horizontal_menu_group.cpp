@@ -25,14 +25,10 @@
 namespace deluge::gui::menu_item {
 
 std::string_view HorizontalMenuGroup::getTitle() const {
-	// current_menu_ is only set once the group is first drawn (preparePaging). In between - just after a group is
-	// opened or paged into for the first time - something else can already ask for the title: Knob Layer's feedback
-	// task asks every 50 ms to send the E16 its page name. Dereferencing the null pointer called through garbage and
-	// froze the unit (Dec 11 2026, on the E16 while paging menus). Until then, the group's own title.
-	if (current_menu_ == nullptr) {
-		return HorizontalMenu::getTitle();
-	}
-	return current_menu_->getTitle();
+	// current_menu_ is only set once preparePaging() has run, which a vertical render never does. Knob Layer's
+	// feedback task can also ask for the title (every 50 ms) before then; a null dereference here froze the unit
+	// (Dec 11 2026). Until then, the group's own title.
+	return current_menu_ != nullptr ? current_menu_->getTitle() : HorizontalMenu::getTitle();
 }
 
 void HorizontalMenuGroup::beginSession(MenuItem* navigatedBackwardFrom) {

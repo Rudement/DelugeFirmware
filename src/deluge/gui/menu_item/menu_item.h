@@ -99,6 +99,9 @@ public:
 	/// the E16 knob's 0-127 position then picks the value directly, so a sweep goes through every value in order.
 	/// 0 = turn it relatively instead (big ranges, decimals).
 	virtual int32_t knobLayerSteps() { return 0; }
+	/// Knob Layer: false for a setting that rebuilds the sound when it changes (oscillator type, synth mode, a DX7
+	/// cartridge). The E16 can't reach it, so a Random burst can't change it while notes play (review R2 / #37).
+	virtual bool knobLayerAllowed() { return true; }
 	/// @brief Used by the sound editor to mark the current instrument as edited when the select encoder is scrolled.
 	///
 	/// @todo Menu items should probably do that work themselves, rather than bubbling it out to the SoundEditor.

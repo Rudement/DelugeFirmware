@@ -599,8 +599,16 @@ ActionResult InstrumentClipView::buttonAction(deluge::hid::Button b, bool on, bo
 		}
 	}
 	else if (b == SAVE && currentUIMode == UI_MODE_AUDITIONING) {
+		// Saving an auditioned row is for kit rows with a sound drum. In other clips there may be no NoteRow on that
+		// row, and kit rows can have no Drum.
+		if (!on || getCurrentOutputType() != OutputType::KIT) {
+			return ActionResult::DEALT_WITH;
+		}
+		if (inCardRoutine) {
+			return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+		}
 		NoteRow* noteRow = getCurrentInstrumentClip()->getNoteRowOnScreen(lastAuditionedYDisplay, currentSong, nullptr);
-		if (noteRow->drum->type == DrumType::SOUND) {
+		if (noteRow && noteRow->drum && noteRow->drum->type == DrumType::SOUND) {
 			saveKitRowUI.setup((SoundDrum*)noteRow->drum, &noteRow->paramManager);
 			AudioEngine::stopAnyPreviewing();
 			cancelAllAuditioning();
@@ -913,6 +921,12 @@ ActionResult InstrumentClipView::handleScaleButtonAction(bool on, bool inCardRou
 		return ActionResult::DEALT_WITH;
 	}
 
+	// Held grid pads are tied to their notes by screen row and changing the scale moves notes to other rows
+	// just end the presses for sanity
+	if (on && numEditPadPresses > 0) {
+		endAllEditPadPresses();
+	}
+
 	actionLogger.deleteAllLogs(); // Can't undo past this!
 
 	bool inScaleMode = getCurrentInstrumentClip()->inScaleMode;
@@ -948,9 +962,7 @@ ActionResult InstrumentClipView::handleScaleButtonAction(bool on, bool inCardRou
 	}
 	else {
 		// Button release
-		if (currentUIMode == UI_MODE_SCALE_MODE_BUTTON_PRESSED) {
-			currentUIMode = UI_MODE_NONE;
-		}
+		exitUIMode(UI_MODE_SCALE_MODE_BUTTON_PRESSED);
 		if (toggleScaleModeOnButtonRelease && isShortPress(scaleButtonPressTime)) {
 			toggleScaleModeOnButtonRelease = false;
 			if (inScaleMode) {
@@ -1091,15 +1103,13 @@ ramError:
 
 void InstrumentClipView::modEncoderButtonAction(uint8_t whichModEncoder, bool on) {
 
-	// If they want to copy or paste automation...
-	if (Buttons::isButtonPressed(deluge::hid::button::LEARN)) {
-		if (on) {
-			if (Buttons::isShiftButtonPressed()) {
-				pasteAutomation(whichModEncoder);
-			}
-			else {
-				copyAutomation(whichModEncoder);
-			}
+	// Copy / paste uses presses; releases must still reach the sound to stop stutter.
+	if (on && Buttons::isButtonPressed(deluge::hid::button::LEARN)) {
+		if (Buttons::isShiftButtonPressed()) {
+			pasteAutomation(whichModEncoder);
+		}
+		else {
+			copyAutomation(whichModEncoder);
 		}
 	}
 	else {
@@ -1488,7 +1498,12 @@ ramError:
 				break;
 			}
 			if (selectedDrumOnly) {
-				noteRowId = getCurrentKit()->getDrumIndex(getCurrentKit()->selectedDrum);
+				// Paste into the selected drum's NoteRow. Its index in the Kit's drum list is not a NoteRow index
+				// (the two orders differ, and it's -1 with no drum selected).
+				Drum* selectedDrum = getCurrentKit()->selectedDrum;
+				if (!selectedDrum || !getCurrentInstrumentClip()->getNoteRowForDrum(selectedDrum, &noteRowId)) {
+					break;
+				}
 			}
 
 			NoteRow* thisNoteRow = getCurrentInstrumentClip()->noteRows.getElement(noteRowId);
@@ -2270,19 +2285,24 @@ ActionResult InstrumentClipView::potentiallyRandomizeDrumSample(Kit* kit, Drum* 
 	if (path == &nothing) {
 		return ActionResult::NOT_DEALT_WITH;
 	}
-	char* slashAddress = strrchr(path, '/');
+	char const* slashAddress = strrchr(path, '/');
 	if (slashAddress == nullptr) {
 		return ActionResult::NOT_DEALT_WITH;
 	}
 
+	// This allocation avoids shenanigans with trying to terminate in place to get a subpath.
+	// I think the afh filepath can get changed in this process so putting it back could later crash.
+	String dirPath;
+	if (dirPath.set(path, slashAddress - path) != Error::NONE) {
+		display->displayError(Error::INSUFFICIENT_RAM);
+		return ActionResult::DEALT_WITH;
+	}
+
 	// Open directory of current audio file
-	*slashAddress = 0;
-	staticDIR = D_TRY_CATCH(FatFS::Directory::open(path), error, {
-		*slashAddress = '/';
+	staticDIR = D_TRY_CATCH(FatFS::Directory::open(dirPath.get()), error, {
 		display->displayError(Error::SD_CARD);
 		return ActionResult::DEALT_WITH;
 	});
-	*slashAddress = '/';
 
 	// Select random audio file from directory
 	int32_t fileCount = 0;
@@ -2302,10 +2322,7 @@ ActionResult InstrumentClipView::potentiallyRandomizeDrumSample(Kit* kit, Drum* 
 		soundDrum->killAllVoices();
 
 		afh->setAudioFile(nullptr);
-		// set the slash to 0 again
-		*slashAddress = 0;
-		afh->filePath.set(path);
-
+		afh->filePath.set(&dirPath);
 		afh->filePath.concatenate("/");
 		afh->filePath.concatenate(chosenFilename);
 		afh->loadFile(false, true, true, 1, nullptr, false);
@@ -2317,7 +2334,6 @@ ActionResult InstrumentClipView::potentiallyRandomizeDrumSample(Kit* kit, Drum* 
 		}
 		soundDrum->drumName = chosenFilename;
 		kit->beenEdited();
-		*slashAddress = '/';
 
 		// we've randomized a drum sample
 		return ActionResult::ACTIONED_AND_CAUSED_CHANGE;
@@ -2757,6 +2773,11 @@ void InstrumentClipView::editPadAction(bool state, uint8_t yDisplay, uint8_t xDi
 							if (error != Error::NONE) {
 								display->displayError(Error::INSUFFICIENT_RAM);
 							}
+
+							// addCorrespondingNotes() rebuilds the note array and can free the old one, so firstNote
+							// and lastNote (the new note at squareStart) must be found again in the new array
+							firstNote = lastNote =
+							    noteRow->notes.getElement(noteRow->notes.search(squareStart, GREATER_OR_EQUAL));
 						}
 					}
 
@@ -2894,6 +2915,10 @@ void InstrumentClipView::endEditPadPress(uint8_t i) {
 	for (int32_t m = 0; m < kNumExpressionDimensions; m++) {
 		if (editPadPresses[i].stolenMPE[m].num) {
 			delugeDealloc(editPadPresses[i].stolenMPE[m].nodes);
+			// Not every place that reuses this slot resets it (the automation editor's pad presses don't), so leave it
+			// empty rather than pointing at freed memory
+			editPadPresses[i].stolenMPE[m].nodes = nullptr;
+			editPadPresses[i].stolenMPE[m].num = 0;
 		}
 	}
 }
@@ -3398,7 +3423,7 @@ void InstrumentClipView::adjustNoteParameterValue(int32_t withOffset, int32_t wi
 multiplePresses:
 
 		int32_t leftMostPos = 2147483647;
-		int32_t leftMostIndex;
+		int32_t leftMostIndex = -1;
 		// Find the leftmost one. There may be more than one...
 		for (int32_t i = 0; i < edit_targets.size(); i++) {
 			if (edit_targets[i].isActive) {
@@ -3437,6 +3462,12 @@ multiplePresses:
 					}
 				}
 			}
+		}
+
+		// A blurred square whose notes can't be found sets no index; with no leftmost note there's nothing to base the
+		// edit on
+		if (leftMostIndex < 0) {
+			return;
 		}
 
 		int32_t originalParameter = 0;
@@ -4849,7 +4880,14 @@ void InstrumentClipView::scrollVertical_grabNotesPressed(ModelStackWithTimelineC
 					int32_t pos = editPadPresses[i].intendedPos;
 					ModelStackWithNoteRow* modelStackWithNoteRow =
 					    clip->getNoteRowOnScreen(editPadPresses[i].yDisplay, modelStack);
-					NoteRow* thisNoteRow = modelStackWithNoteRow->getNoteRow();
+					NoteRow* thisNoteRow = modelStackWithNoteRow->getNoteRowAllowNull();
+					// If the row has gone from under the press, there's no note to carry along - let go of it
+					if (thisNoteRow == nullptr) {
+						endEditPadPress(i);
+						checkIfAllEditPadPressesEnded(false);
+						reassessAuditionStatus(editPadPresses[i].yDisplay);
+						continue;
+					}
 					thisNoteRow->deleteNoteByPos(modelStackWithNoteRow, pos, action);
 
 					ParamCollectionSummary* mpeParamsSummary = thisNoteRow->paramManager.getExpressionParamSetSummary();
@@ -4893,8 +4931,13 @@ void InstrumentClipView::scrollVertical_dragSelectedNoteRow(InstrumentClip* clip
 	// If the Kit arpeggiator is active and playback is stopped, we must reset it so notes are reassigned
 	// If playback is active, the rendering will take care of it
 	if (isKit && !playbackHandler.isEitherClockActive()) {
-		clip->noteRows.getElement(noteRowToShiftI)->drum->arpeggiator.reset();
-		clip->noteRows.getElement(noteRowToSwapWithI)->drum->arpeggiator.reset();
+		// Kit NoteRows can have no Drum
+		for (int32_t i : {noteRowToShiftI, noteRowToSwapWithI}) {
+			Drum* drum = clip->noteRows.getElement(i)->drum;
+			if (drum) {
+				drum->arpeggiator.reset();
+			}
+		}
 		((Kit*)output)->arpeggiator.reset();
 	}
 }
@@ -4982,9 +5025,10 @@ void InstrumentClipView::scrollVertical_potentiallySwitchOnAuditionedNotes(
 void InstrumentClipView::scrollVertical_placeNotesPressed(ModelStackWithTimelineCounter* modelStack,
                                                           InstrumentClip* clip, bool isKit) {
 	Action* action = actionLogger.getNewAction(ActionType::NOTE_EDIT, ActionAddition::ALLOWED);
-	// if (!action) return; // Couldn't happen?
-
-	action->updateYScrollClipViewAfter(clip);
+	// getNewAction() returns null e.g. while recording to the arrangement, or if out of memory
+	if (action) {
+		action->updateYScrollClipViewAfter(clip);
+	}
 
 	for (int32_t i = 0; i < kEditPadPressBufferSize; i++) {
 		if (editPadPresses[i].isActive) {
@@ -5893,7 +5937,7 @@ void InstrumentClipView::potentiallyRefreshNoteRowMenu() {
 // sub-function of AuditionPadAction
 // pad is released, end previous audition pad press
 void InstrumentClipView::finishAuditioningRow(int32_t yDisplay, ModelStackWithNoteRow* modelStack,
-                                              NoteRow* noteRowOnActiveClip) {
+                                              NoteRow* noteRowOnActiveClip, bool changeRowSelection) {
 	if (auditionPadIsPressed[yDisplay]) {
 		bool auditionNoteWasSounding = lastAuditionedVelocityOnScreen[yDisplay] != 255;
 		auditionPadIsPressed[yDisplay] = 0;
@@ -5908,8 +5952,8 @@ void InstrumentClipView::finishAuditioningRow(int32_t yDisplay, ModelStackWithNo
 			sendAuditionNote(false, yDisplay, 64, 0);
 		}
 	}
-	display->cancelPopup();        // In case euclidean stuff was being edited etc
-	someAuditioningHasEnded(true); // lastAuditionedYDisplay == yDisplay);
+	display->cancelPopup(); // In case euclidean stuff was being edited etc
+	someAuditioningHasEnded(changeRowSelection);
 	actionLogger.closeAction(ActionType::EUCLIDEAN_NUM_EVENTS_EDIT);
 	actionLogger.closeAction(ActionType::NOTEROW_ROTATE);
 }
@@ -5923,7 +5967,7 @@ void InstrumentClipView::cancelAllAuditioning() {
 	}
 }
 
-void InstrumentClipView::enterDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording) {
+bool InstrumentClipView::setUpDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording) {
 
 	D_PRINTLN("enterDrumCreator");
 
@@ -5946,7 +5990,7 @@ void InstrumentClipView::enterDrumCreator(ModelStackWithNoteRow* modelStack, boo
 	if (error != Error::NONE) {
 doDisplayError:
 		display->displayError(error);
-		return;
+		return false;
 	}
 
 	void* memory = GeneralMemoryAllocator::get().allocMaxSpeed(sizeof(SoundDrum));
@@ -5979,12 +6023,18 @@ doDisplayError:
 
 	setSelectedDrum(newDrum); // Does this really need to render?
 
-	// This operation targets the new drum, even if a previous grid-pad action left
-	// the editor configured for kit-global FX while Affect Entire was enabled.
-	soundEditor.setupKitGlobalFXMenu = false;
-	if (!soundEditor.setup(getCurrentInstrumentClip(), &menu_item::file0SelectorMenu, 0)) {
+	// This operation targets the new drum, even with Affect Entire on
+	if (!soundEditor.setup(getCurrentInstrumentClip(), &menu_item::file0SelectorMenu, 0,
+	                       SoundEditor::KitTarget::DRUM)) {
 		// The new drum stays in the kit as an ordinary empty drum, but say why the browser didn't open
 		display->displayError(Error::UNSPECIFIED);
+		return false;
+	}
+	return true;
+}
+
+void InstrumentClipView::enterDrumCreator(ModelStackWithNoteRow* modelStack, bool doRecording) {
+	if (!setUpDrumCreator(modelStack, doRecording)) {
 		return;
 	}
 
@@ -7167,8 +7217,8 @@ void InstrumentClipView::commandStartQuantize(int8_t offset, NudgeMode mode) {
 
 ActionResult InstrumentClipView::commandStopQuantize(int32_t y) {
 	ActionResult res;
-	bool inNoteEditor = getRootUI() == &automationView && automationView.inNoteEditor();
-	if (inNoteEditor) {
+	// Automation View owns the audition release even if a shortcut changed its editor.
+	if (getRootUI() == &automationView) {
 		InstrumentClip* clip = getCurrentInstrumentClip();
 		Output* output = clip->output;
 		OutputType outputType = output->type;
@@ -8543,6 +8593,10 @@ void InstrumentClipView::generateNotesIntoRow(ModelStackWithNoteRow* modelStack,
 
 		NoteRow* row = rowStack->getNoteRowAllowNull();
 
+		// Review UI-5: a target row with a length of its own (or the clip's, when the auditioned row is longer) only
+		// gets the notes that fall inside it, and the last one stops at its end.
+		const int32_t rowLength = std::min<int32_t>(effectiveLength, rowStack->getLoopLength());
+
 		// New NoteVector, pre-allocated so nothing can fail halfway through - the ActionLogger is
 		// about to steal the old data.
 		NoteVector newNotes;
@@ -8560,6 +8614,9 @@ void InstrumentClipView::generateNotesIntoRow(ModelStackWithNoteRow* modelStack,
 			int32_t noteIndex = 0;
 			for (int32_t step = 0; step < numStepsAvailable && n < count; step++) {
 				const int32_t notePos = step * (int32_t)squareWidth;
+				if (notePos >= rowLength) {
+					break; // review UI-5: past this row's end
+				}
 				const bool fires =
 				    promoteQuietest
 				        ? (step == quietestStep)
@@ -8588,6 +8645,11 @@ void InstrumentClipView::generateNotesIntoRow(ModelStackWithNoteRow* modelStack,
 			}
 		}
 
+		if (n < count) {
+			newNotes.deleteAtIndex(n, count - n); // review UI-5: the ones that fell past this row's end
+			count = n;
+		}
+
 		// Lengths last, because a gate over 100% has to know where the next note starts. Two
 		// overlapping notes in one row is not a state a NoteVector is allowed to be in. Notes in
 		// *different* rows may overlap, and at a wide range and a long gate they will - which is what
@@ -8595,7 +8657,7 @@ void InstrumentClipView::generateNotesIntoRow(ModelStackWithNoteRow* modelStack,
 		for (int32_t i = 0; i < count; i++) {
 			Note* note = newNotes.getElement(i);
 			const int32_t maxLength =
-			    ((i + 1) < count) ? (newNotes.getElement(i + 1)->pos - note->pos) : (effectiveLength - note->pos);
+			    ((i + 1) < count) ? (newNotes.getElement(i + 1)->pos - note->pos) : (rowLength - note->pos);
 			int32_t length = (int32_t)((uint32_t)squareWidth * (uint32_t)gatePercent / 100u);
 			if (length > maxLength) {
 				length = maxLength;

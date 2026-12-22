@@ -27,6 +27,7 @@
 namespace deluge::gui::menu_item {
 class SynthModeSelection final : public Selection {
 public:
+	bool knobLayerAllowed() override { return false; } // rebuilds the sound: not from the E16
 	using Selection::Selection;
 	void readCurrentValue() override { this->setValue(soundEditor.currentSound->synthMode); }
 	bool usesAffectEntire() override { return true; }

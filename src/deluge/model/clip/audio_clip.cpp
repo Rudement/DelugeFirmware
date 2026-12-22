@@ -43,8 +43,13 @@
 
 namespace params = deluge::modulation::params;
 
+// Review DSP-1: see "lastSelectedParamMap" below.
+static bool sParamMapSeen = false;
+static bool sParamSelectionValid = false;
+
 extern "C" {
 #include "RZA1/uart/sio_char.h"
+
 extern uint8_t currentlyAccessingCard;
 }
 
@@ -540,6 +545,14 @@ void AudioClip::setupPlaybackBounds() {
 		int32_t length = getCurrentlyRecordingLinearly() ? originalLength : loopLength;
 		guide.sequenceSyncLengthTicks = length;
 		guide.setupPlaybackBounds(sampleControls.isCurrentlyReversed());
+	}
+}
+
+void AudioClip::setSampleMarker(uint64_t& marker, uint64_t position) {
+	marker = position;
+	bool reversed = sampleControls.isCurrentlyReversed();
+	if (sampleHolder.audioFile && &marker == (reversed ? &sampleHolder.endPos : &sampleHolder.startPos)) {
+		sampleHolder.claimClusterReasons(reversed, CLUSTER_LOAD_IMMEDIATELY_OR_ENQUEUE);
 	}
 }
 
@@ -1095,6 +1108,7 @@ void AudioClip::writeDataToFile(Serializer& writer, Song* song) {
 		writer.writeAttribute("onAutomationInstrumentClipView", 1);
 	}
 	if (lastSelectedParamID != params::kNoParamID) {
+		writer.writeAttribute("lastSelectedParamMap", 1); // review DSP-1: this firmware's param numbering
 		writer.writeAttribute("lastSelectedParamID", lastSelectedParamID);
 		writer.writeAttribute("lastSelectedParamKind", util::to_underlying(lastSelectedParamKind));
 		writer.writeAttribute("lastSelectedParamShortcutX", lastSelectedParamShortcutX);
@@ -1198,24 +1212,53 @@ someError:
 			onAutomationClipView = reader.readTagOrAttributeValueInt();
 		}
 
+		// Review DSP-1: the saved selection is a raw param number, and George's added params shifted the numbering.
+		// Only a file saved with this numbering ("lastSelectedParamMap", written just before) keeps its selection;
+		// one from stock or an older build opens the automation editor on the overview instead of a wrong lane.
+		else if (!strcmp(tagName, "lastSelectedParamMap")) {
+			sParamMapSeen = reader.readTagOrAttributeValueInt() == 1;
+		}
 		else if (!strcmp(tagName, "lastSelectedParamID")) {
-			lastSelectedParamID = reader.readTagOrAttributeValueInt();
+			const int32_t savedParamId = reader.readTagOrAttributeValueInt();
+			lastSelectedParamID = sParamMapSeen ? savedParamId : params::kNoParamID;
+			sParamSelectionValid = sParamMapSeen;
+			sParamMapSeen = false;
 		}
 
 		else if (!strcmp(tagName, "lastSelectedParamKind")) {
-			lastSelectedParamKind = static_cast<params::Kind>(reader.readTagOrAttributeValueInt());
+			{
+				const auto v = static_cast<params::Kind>(reader.readTagOrAttributeValueInt());
+				if (sParamSelectionValid) {
+					lastSelectedParamKind = v;
+				}
+			}
 		}
 
 		else if (!strcmp(tagName, "lastSelectedParamShortcutX")) {
-			lastSelectedParamShortcutX = reader.readTagOrAttributeValueInt();
+			{
+				const auto v = reader.readTagOrAttributeValueInt();
+				if (sParamSelectionValid) {
+					lastSelectedParamShortcutX = v;
+				}
+			}
 		}
 
 		else if (!strcmp(tagName, "lastSelectedParamShortcutY")) {
-			lastSelectedParamShortcutY = reader.readTagOrAttributeValueInt();
+			{
+				const auto v = reader.readTagOrAttributeValueInt();
+				if (sParamSelectionValid) {
+					lastSelectedParamShortcutY = v;
+				}
+			}
 		}
 
 		else if (!strcmp(tagName, "lastSelectedParamArrayPosition")) {
-			lastSelectedParamArrayPosition = reader.readTagOrAttributeValueInt();
+			{
+				const auto v = reader.readTagOrAttributeValueInt();
+				if (sParamSelectionValid) {
+					lastSelectedParamArrayPosition = v;
+				}
+			}
 		}
 
 		else {

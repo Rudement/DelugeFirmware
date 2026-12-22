@@ -29,6 +29,34 @@ struct FxSettings {
 	uint8_t delayType = 0;       ///< 0 normal (mono), 1 ping-pong (the LXR's), 2 bounce (Rudement: mono in, one side)
 
 	bool operator==(const FxSettings&) const = default;
+
+	/// Review ELX-2: values from a kit file or an imported .SND go through this, so the menu, the DSP and the E16
+	/// feedback never see an out-of-range byte (a P value over 127 went to the E16 as a MIDI status byte).
+	void sanitise() {
+		if (type >= kNumTypes) {
+			type = OFF;
+		}
+		if (amount > 100) {
+			amount = 100;
+		}
+		for (uint8_t& v : p) {
+			if (v > 127) {
+				v = 127;
+			}
+		}
+		if (distType > 2) {
+			distType = 2;
+		}
+		if (ratio > 5) {
+			ratio = 5;
+		}
+		if (wave > 5) {
+			wave = 3;
+		}
+		if (delayType > 2) {
+			delayType = 0;
+		}
+	}
 };
 
 constexpr int32_t kFxDelaySize = 0x7FFF; ///< FX_BUFFER_SIZE: the delay memory is kFxDelaySize + 1 half floats

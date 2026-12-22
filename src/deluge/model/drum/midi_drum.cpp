@@ -59,20 +59,17 @@ void MIDIDrum::noteOn(ModelStackWithThreeMainThings* modelStack, uint8_t velocit
 	ArpReturnInstruction instruction;
 	// Run everything by the Arp...
 	arpeggiator.noteOn(arpSettings, note, velocity, &instruction, fromMIDIChannel, mpeValues);
-	const bool arpGaveNoOffs = instruction.noteCodeOffPostArp[0] == ARP_NOTE_NONE;
-
 	// Note-event seam, after the arp and before the dispatch, same as everywhere else.
 	const bool keepNote = runMidiFxOnNoteEvent(instruction);
 
 	// Fix #31: a note-off the MIDI FX chain added (Gate Time releasing an earlier held hit of this row) goes out
-	// before the note-on. Any the arp returned here are still dropped, as they always were.
-	if (arpGaveNoOffs) {
-		for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
-			if (instruction.noteCodeOffPostArp[n] == ARP_NOTE_NONE) {
-				break;
-			}
-			noteOffPostArp(instruction.noteCodeOffPostArp[n]);
+	// before the note-on. Since 1.3.1 (#5255) the arp can also return one here, for a hit that is already sounding;
+	// it goes out first too, as on a MIDI track, so note-ons and note-offs stay paired.
+	for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+		if (instruction.noteCodeOffPostArp[n] == ARP_NOTE_NONE) {
+			break;
 		}
+		noteOffPostArp(instruction.noteCodeOffPostArp[n]);
 	}
 	if (!keepNote) {
 		return;

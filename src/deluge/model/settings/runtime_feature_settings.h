@@ -61,6 +61,11 @@ enum RuntimeFeatureStateVisualizer : uint32_t {
 enum class RuntimeFeatureStateShortcutOverlay : uint32_t { Off = 0, MenuOnly = 1, MenuAndClip = 2 };
 
 /// Every setting needs to be declared in here
+/// Values of RuntimeFeatureSettingType::AlteredNoteShading (A1). 0 / 1 are the old Off / On switch.
+constexpr uint32_t kAlteredNotesOff = 0;
+constexpr uint32_t kAlteredNotesYellow = 1;
+constexpr uint32_t kAlteredNotesPale = 2;
+
 enum RuntimeFeatureSettingType : uint32_t {
 	DrumRandomizer,
 	Quantize,

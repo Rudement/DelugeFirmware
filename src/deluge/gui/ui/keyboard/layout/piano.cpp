@@ -98,12 +98,13 @@ void KeyboardLayoutPiano::renderPads(RGB image[][kDisplayWidth + kSideBarWidth])
 				int32_t noteWithinOctave = (uint16_t)((note + kOctaveSize) - getRootNote()) % kOctaveSize;
 				RGB colourSource = noteColours[y / 2];
 				// Active Root Note: Full brightness and colour (unless the white chord-shape wins)
-				if (noteWithinOctave == 0 && octaveActiveNotes[noteWithinOctave] && getHighlightedNotes()[note] < 254) {
+				if (noteWithinOctave == 0 && octaveActiveNotes[noteWithinOctave] && (note >= kHighestKeyboardNote || getHighlightedNotes()[note] < 254)) {
 					image[y][x] = colourSource.adjust(255, 1);
 				}
 				// White sentinels always show + win: 255 = chord-memory shape (full white), 254 = playback
 				// note-preview (dimmer white). Lower values are velocity-tinted incoming notes (toggle-gated).
-				else if (getHighlightedNotes()[note] != 0
+				else if (note < kHighestKeyboardNote // The top octaves go past the end of the highlight array
+				         && getHighlightedNotes()[note] != 0
 				         && (getHighlightedNotes()[note] >= 254
 				             || runtimeFeatureSettings.get(RuntimeFeatureSettingType::HighlightIncomingNotes)
 				                    == RuntimeFeatureStateToggle::On)) {

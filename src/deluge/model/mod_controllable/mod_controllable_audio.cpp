@@ -264,7 +264,10 @@ void ModControllableAudio::processFX(std::span<StereoSample> buffer, ModFXType m
 		// while the fade is still moving, which is why this asks about the ramp as well as the
 		// switch. Once the ramp reaches zero the loop is skipped exactly as it always was, and a
 		// song that never turns the effect on still pays nothing for it.
-		bool gristleEnabled = deluge::dsp::gristle::isEnabled(unpatchedParams->getValue(params::UNPATCHED_GRISTLE_ON));
+		// Review R6 (George: yes): with its Rudement upgrades switch Off the Gristleizer is not heard, as on stock -
+		// even in a song saved with it on. Its settings stay, so switching it back On brings it back; the ramp fades it.
+		bool gristleEnabled = runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnableGristleizer)
+		                      && deluge::dsp::gristle::isEnabled(unpatchedParams->getValue(params::UNPATCHED_GRISTLE_ON));
 		if (gristleEnabled || gristleMemory.enableRamp > 0) {
 			q31_t gristleDepth = unpatchedParams->getValue(params::UNPATCHED_GRISTLE_DEPTH);
 			q31_t gristleMode = unpatchedParams->getValue(params::UNPATCHED_GRISTLE_MODE);
@@ -407,8 +410,10 @@ void ModControllableAudio::processFX(std::span<StereoSample> buffer, ModFXType m
 	// EQ -------------------------------------------------------------------------------------
 	bool thisDoBass = hasBassAdjusted(paramManager);
 	bool thisDoTreble = hasTrebleAdjusted(paramManager);
-	bool thisDoLowMid = hasLowMidAdjusted(paramManager);
-	bool thisDoHighMid = hasHighMidAdjusted(paramManager);
+	// Review R6: the two mid bands are the 4-band EQ's; with its switch Off they are not heard, as on stock.
+	const bool fourBandEqOn = runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::FourBandEq);
+	bool thisDoLowMid = fourBandEqOn && hasLowMidAdjusted(paramManager);
+	bool thisDoHighMid = fourBandEqOn && hasHighMidAdjusted(paramManager);
 
 	// Bass. No-change represented by 0. Off completely represented by -536870912
 	int32_t positive = (unpatchedParams->getValue(params::UNPATCHED_BASS) >> 1) + 1073741824;
@@ -2419,6 +2424,11 @@ void ModControllableAudio::processClouds(std::span<StereoSample> buffer, Unpatch
 	if (cloudsMode == CloudsMode::OFF || cloudsFX == nullptr) {
 		// Nothing allocated and nothing to do -- the common case, and the
 		// reason Clouds is free when switched off.
+		return;
+	}
+	// Review R6: with the Wisps switch Off it is not heard (the sound passes dry), as on stock, even in a song saved
+	// with it on. Its mode and settings stay, so switching it back On brings it back.
+	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnableCloudsFX)) {
 		return;
 	}
 	cloudsFX->setPosition(unpatchedParams->getValue(ids.position));

@@ -31,7 +31,6 @@
 #include "io/midi/midi_takeover.h"
 #include "model/clip/clip_instance.h"
 #include "model/clip/instrument_clip.h"
-#include "model/clip/instrument_clip_minder.h"
 #include "model/drum/drum.h"
 #include "model/instrument/kit.h"
 #include "model/instrument/melodic_instrument.h"
@@ -57,6 +56,7 @@ using namespace gui;
 #define SETTINGS_FOLDER "SETTINGS"
 #define MIDI_FOLLOW_XML "SETTINGS/MIDIFollow.XML"
 #define MIDI_DEFAULTS_TAG "defaults"
+#define MIDI_DEFAULTS_RUDEMENT_MAP_VERSION_TAG "rudementMapVersion"
 #define MIDI_DEFAULTS_SETTINGS_TAG "settings"
 // channels
 #define MIDI_DEFAULTS_SETTINGS_CHANNELS_TAG "channels"
@@ -71,6 +71,50 @@ using namespace gui;
 #define MIDI_DEFAULTS_SETTINGS_DISPLAYPARAM_TAG "display_param"
 #define MIDI_DEFAULTS_SETTINGS_DISPLAYPARAM_POPUP_TAG "popup"
 #define MIDI_DEFAULTS_CC_TAG "cc_mappings"
+
+namespace {
+/// Review MIO-2 / R8: the MIDIFollow.XML map version this build writes. 0 = a file from before the stamp. A stamped
+/// file says which params it already had a chance to map, so a default the user took out is not put back.
+constexpr int32_t kRudementMapVersion = 1;
+int32_t fileMapVersion = 0;
+
+/// The params Rudement added to MIDI Follow (map version 1). A file older than the stamp never knew them, so these -
+/// and only these - get their default CC when the file doesn't mention them.
+bool isRudementUnpatchedParam(int32_t u) {
+	switch (u) {
+	case params::UNPATCHED_SEAR_TONE:
+	case params::UNPATCHED_LOW_MID:
+	case params::UNPATCHED_LOW_MID_FREQ:
+	case params::UNPATCHED_HIGH_MID:
+	case params::UNPATCHED_HIGH_MID_FREQ:
+	case params::UNPATCHED_GRISTLE_ON:
+	case params::UNPATCHED_GRISTLE_RATE:
+	case params::UNPATCHED_GRISTLE_DEPTH:
+	case params::UNPATCHED_GRISTLE_SHAPE:
+	case params::UNPATCHED_GRISTLE_BIAS:
+	case params::UNPATCHED_GRISTLE_MODE:
+	case params::UNPATCHED_GRISTLE_LEVEL:
+	case params::UNPATCHED_GRISTLE_FREQ:
+	case params::UNPATCHED_GRISTLE_RES:
+	case params::UNPATCHED_GRISTLE_DIRT:
+	case params::UNPATCHED_GRISTLE_PATTERN:
+	case params::UNPATCHED_GRISTLE_VARIATION:
+	case params::UNPATCHED_GRISTLE_SYNC:
+	case params::UNPATCHED_GRISTLE_BLEND:
+	case params::UNPATCHED_MORPH:
+	case params::UNPATCHED_MORPH_SLOT:
+		return true;
+	default:
+		return false;
+	}
+}
+bool isRudementSoundParam(size_t paramId) {
+	if (paramId < params::UNPATCHED_START) {
+		return paramId == params::LOCAL_SEAR;
+	}
+	return isRudementUnpatchedParam(static_cast<int32_t>(paramId - params::UNPATCHED_START));
+}
+} // namespace
 
 constexpr int32_t PARAM_ID_NONE = 255;
 constexpr int32_t MIDI_CC_MUTE = 89;
@@ -520,9 +564,9 @@ Clip* MidiFollow::getSelectedOrActiveClip() {
 
 	clip = getSelectedClip();
 
-	// if the clip is null, it means you're in a song view and you aren't holding a clip
-	// in that case, we want to control the active clip
-	if (!clip) {
+	// Fall back only when no arranger row is held. A selected row without a clip must not control another output.
+	if (!clip && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW_AUDITION)
+	    && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW)) {
 		clip = getCurrentClip();
 		if (clip) {
 			Output* output = clip->output;
@@ -700,17 +744,22 @@ Clip* MidiFollow::getActiveClip(ModelStack* modelStack) {
 		}
 	}
 
-	// If you have an output for which no clip is active,
-	// when auditioning a clip for that output,
-	// the active clip for that output should be set to the current clip.
-	Clip* currentClip = getCurrentClip();
-	if (currentClip && (currentClip->type == ClipType::INSTRUMENT)) {
-		if (currentClip->output) {
-			InstrumentClipMinder::makeCurrentClipActiveOnInstrumentIfPossible(modelStack);
-			return currentClip->output->getActiveClip();
-		}
+	// Arranger audition pads select an output without changing the current clip. Use the same selection as CCs.
+	Clip* clip = getSelectedClip();
+	if (!clip && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW_AUDITION)
+	    && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW)) {
+		clip = getCurrentClip();
 	}
-	return nullptr;
+	if (!clip || clip->type != ClipType::INSTRUMENT || !clip->output) {
+		return nullptr;
+	}
+
+	Output* output = clip->output;
+	// Activate the selected clip only if its output is available; do not replace a clip that is playing.
+	if (!clip->isActiveOnOutput() && currentPlaybackMode->isOutputAvailable(output)) {
+		output->setActiveClip(modelStack->addTimelineCounter(clip));
+	}
+	return output->getActiveClip();
 }
 
 /// used to forward midi messages to specific tracks
@@ -2083,6 +2132,9 @@ bool MidiFollow::writeDefaultsToFile() {
 	writer.writeOpeningTagBeginning(MIDI_DEFAULTS_TAG);
 	writer.writeOpeningTagEnd();
 
+	// Review MIO-2: which map version wrote this (stock skips the tag). Written first, so it is read before the CCs.
+	writer.writeTag(MIDI_DEFAULTS_RUDEMENT_MAP_VERSION_TAG, kRudementMapVersion);
+
 	//<cc_mappings>
 	writer.writeOpeningTagBeginning(MIDI_DEFAULTS_CC_TAG);
 	writer.writeOpeningTagEnd();
@@ -2255,6 +2307,7 @@ void MidiFollow::completeLegacyFlashMigration(bool defaultsWereWritten) {
 }
 
 /// read defaults from XML
+
 void MidiFollow::readDefaultsFromFile() {
 	// no need to keep reading from SD card after first load
 	if (successfullyReadDefaultsFromFile) {
@@ -2301,9 +2354,13 @@ void MidiFollow::readDefaultsFromFile() {
 
 	Deserializer& reader = *activeDeserializer;
 	char const* tag_name;
+	fileMapVersion = 0;
 	while (*(tag_name = reader.readNextTagOrAttributeName())) {
+		if (!strcmp(tag_name, MIDI_DEFAULTS_RUDEMENT_MAP_VERSION_TAG)) {
+			fileMapVersion = reader.readTagOrAttributeValueInt();
+		}
 		// step into the <cc_mappings> tag
-		if (!strcmp(tag_name, MIDI_DEFAULTS_CC_TAG)) {
+		else if (!strcmp(tag_name, MIDI_DEFAULTS_CC_TAG)) {
 			readDefaultMappingsFromFile(reader);
 		}
 		// step into the <settings> tag
@@ -2319,24 +2376,36 @@ void MidiFollow::readDefaultsFromFile() {
 	activeDeserializer->closeWriter();
 	successfullyReadDefaultsFromFile = true;
 
-	for (size_t paramId = 0; paramId < defaultSoundParamToCC.size(); paramId++) {
-		uint8_t cc = defaultSoundParamToCC[paramId];
-		if (!soundParamInFile[paramId] && cc <= kMaxMIDIValue && ccToSoundParam[cc] == PARAM_ID_NONE) {
-			ccToSoundParam[cc] = static_cast<uint8_t>(paramId);
-			soundParamToCC[paramId] = cc;
+	// Review MIO-2 / R8: only a file older than the map-version stamp gets defaults put back, and then only for the
+	// params Rudement added (it never knew them). A stock default the user took out of the file stays out, as on
+	// stock, and a CC the other map already uses isn't doubled up. The file is then rewritten with the stamp, so this
+	// happens once.
+	const bool refill = fileMapVersion < kRudementMapVersion;
+	if (refill) {
+		for (size_t paramId = 0; paramId < defaultSoundParamToCC.size(); paramId++) {
+			uint8_t cc = defaultSoundParamToCC[paramId];
+			if (!soundParamInFile[paramId] && isRudementSoundParam(paramId) && cc <= kMaxMIDIValue
+			    && ccToSoundParam[cc] == PARAM_ID_NONE && ccToGlobalParam[cc] == PARAM_ID_NONE) {
+				ccToSoundParam[cc] = static_cast<uint8_t>(paramId);
+				soundParamToCC[paramId] = cc;
+			}
 		}
-	}
-	for (size_t paramId = 0; paramId < defaultGlobalParamToCC.size(); paramId++) {
-		uint8_t cc = defaultGlobalParamToCC[paramId];
-		if (!globalParamInFile[paramId] && cc <= kMaxMIDIValue && ccToGlobalParam[cc] == PARAM_ID_NONE) {
-			ccToGlobalParam[cc] = static_cast<uint8_t>(paramId);
-			globalParamToCC[paramId] = cc;
+		for (size_t paramId = 0; paramId < defaultGlobalParamToCC.size(); paramId++) {
+			uint8_t cc = defaultGlobalParamToCC[paramId];
+			if (!globalParamInFile[paramId] && isRudementUnpatchedParam(static_cast<int32_t>(paramId))
+			    && cc <= kMaxMIDIValue && ccToGlobalParam[cc] == PARAM_ID_NONE && ccToSoundParam[cc] == PARAM_ID_NONE) {
+				ccToGlobalParam[cc] = static_cast<uint8_t>(paramId);
+				globalParamToCC[paramId] = cc;
+			}
 		}
 	}
 
 	// Write the migrated settings back out over the <settings> block we just skipped
 	if (FlashStorage::areLegacyMidiFollowSettingsPending()) {
 		completeLegacyFlashMigration(writeDefaultsToFile());
+	}
+	else if (refill) {
+		writeDefaultsToFile(); // stamp it (review MIO-2), so the one-time refill and migrations don't repeat
 	}
 }
 
@@ -2394,7 +2463,7 @@ void MidiFollow::readDefaultMappingsFromFile(Deserializer& reader) {
 	// Morph's old defaults were 90 (collides with the Gristleator Pattern) and then 102 (upstream's Env 3
 	// attack, taken over in the song-level views). A MIDIFollow.XML written by an older build still says
 	// one of them: move Morph to its default, CC 4, as long as nothing in the file has taken CC 4 (fix #22).
-	{
+	if (fileMapVersion < kRudementMapVersion) { // review MIO-2: a stamped file already had this done
 		uint8_t oldCC = globalParamToCC[params::UNPATCHED_MORPH];
 		if ((oldCC == 90 || oldCC == 102) && ccToGlobalParam[4] == PARAM_ID_NONE
 		    && ccToSoundParam[4] == PARAM_ID_NONE) {
@@ -2409,10 +2478,13 @@ void MidiFollow::readDefaultMappingsFromFile(Deserializer& reader) {
 	// Fix #22: Gristle On on 89 and the Slicer's Pattern on 90 were this firmware's old defaults, and
 	// clash with upstream's per-track mute (89) / solo (90). A file written by an older build still
 	// says so; take those two mappings out (they now have no default, so nothing refills them).
-	dropMappingFromFile(params::UNPATCHED_START + params::UNPATCHED_GRISTLE_ON, params::UNPATCHED_GRISTLE_ON,
-	                    MIDI_CC_MUTE);
-	dropMappingFromFile(params::UNPATCHED_START + params::UNPATCHED_GRISTLE_PATTERN,
-	                    params::UNPATCHED_GRISTLE_PATTERN, MIDI_CC_SOLO);
+	// A stamped file (review MIO-2) already had this done, so a CC learned onto 89/90 by hand since then stays.
+	if (fileMapVersion < kRudementMapVersion) {
+		dropMappingFromFile(params::UNPATCHED_START + params::UNPATCHED_GRISTLE_ON, params::UNPATCHED_GRISTLE_ON,
+		                    MIDI_CC_MUTE);
+		dropMappingFromFile(params::UNPATCHED_START + params::UNPATCHED_GRISTLE_PATTERN,
+		                    params::UNPATCHED_GRISTLE_PATTERN, MIDI_CC_SOLO);
+	}
 }
 
 /// Takes one old default out of the mappings just read from MIDIFollow.XML: the sound param

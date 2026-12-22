@@ -17,6 +17,7 @@
 #pragma once
 #include "gui/l10n/l10n.h"
 #include "gui/menu_item/formatted_title.h"
+#include "gui/menu_item/horizontal_menu.h"
 #include "gui/menu_item/menu_item.h"
 #include "gui/ui/audio_recorder.h"
 #include "gui/ui/sound_editor.h"
@@ -37,15 +38,16 @@ public:
 		soundEditor.shouldGoUpOneLevelOnBegin = true;
 		soundEditor.setCurrentSource(source_id_);
 
-		if (parentMenuHeadingTo != nullptr && menuItemHeadingTo != nullptr) {
+		// These can be left over from a session that never began, so only go there if it'll render horizontally
+		if (parentMenuHeadingTo != nullptr && menuItemHeadingTo != nullptr
+		    && parentMenuHeadingTo->renderingStyle() == Submenu::HORIZONTAL) {
 			parentMenuHeadingTo->focusChild(menuItemHeadingTo);
 			soundEditor.navigationDepth = 0;
 			soundEditor.menuItemNavigationRecord[soundEditor.navigationDepth] = parentMenuHeadingTo;
 			soundEditor.shouldGoUpOneLevelOnBegin = false;
-
-			parentMenuHeadingTo = nullptr;
-			menuItemHeadingTo = nullptr;
 		}
+		parentMenuHeadingTo = nullptr;
+		menuItemHeadingTo = nullptr;
 
 		if (bool success = openUI(&audioRecorder); !success) {
 			if (getCurrentUI() == &soundEditor) {
@@ -58,14 +60,13 @@ public:
 	}
 
 	bool isRelevant(ModControllableAudio* modControllable, int32_t) const override {
+		// A kit's MIDI or gate row shares the drum Actions menu but has no sound to record into
 		const auto sound = static_cast<Sound*>(modControllable);
-		if (sound->getSynthMode() != SynthMode::SUBTRACTIVE) {
+		if (sound == nullptr || sound->getSynthMode() != SynthMode::SUBTRACTIVE) {
 			return false;
 		}
-		// Recording audio into a Plaits source is meaningless -- it would just
-		// replace the engine with a sample. The FileSelector next to this one
-		// already checks oscType; this item never has, which is why it shows for
-		// every subtractive osc type including DX7. Narrowed only for PLAITS.
+		// Recording audio into a Plaits (Bouls) or Elixir source is meaningless -- it would just replace the engine
+		// with a sample.
 		return sound->sources[source_id_].oscType != OscType::PLAITS
 		       && sound->sources[source_id_].oscType != OscType::ELIXIR;
 	}

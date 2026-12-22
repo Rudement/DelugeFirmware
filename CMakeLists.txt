@@ -5,7 +5,7 @@ set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_LIST_DIR}/scripts/cmake/CMakeToolchainD
 
 project(Deluge
     LANGUAGES CXX C ASM
-    VERSION 1.3.0
+    VERSION 1.3.1
 )
 include(FetchContent)
 include(ProcessorCount)
@@ -28,8 +28,8 @@ endif()
 # storage_manager.cpp writes into every saved song as the firmwareVersion attribute. Changing
 # it would make songs saved here claim a version no official firmware ever reported.
 # DISPLAY_VERSION only affects the filename and the version readout, so song files stay
-# byte-identical to stock 1.3.0.
-set(DISPLAY_VERSION "1.3.0-rudement")
+# byte-identical to stock 1.3.1.
+set(DISPLAY_VERSION "1.3.1-rudement")
 
 set(Python_ROOT $ENV{DBT_TOOLCHAIN_ROOT}/python CACHE STRING "Path to the Python installation")
 find_package(Python REQUIRED COMPONENTS Interpreter)
@@ -296,6 +296,9 @@ target_link_options(deluge PUBLIC
     # $<$<CXX_COMPILER_ID:GNU>:LINKER:--print-memory-usage>
 
     # Link-Time Optimization
+    # Mixed class layouts / incompatible declarations can link but corrupt memory at runtime.
+    $<$<CXX_COMPILER_ID:GNU>:-Werror=odr>
+    $<$<CXX_COMPILER_ID:GNU>:-Werror=lto-type-mismatch>
     $<$<CONFIG:RELEASE,RELWITHDEBINFO>:-flto=auto>
     $<$<CONFIG:RELEASE,RELWITHDEBINFO>:-fuse-linker-plugin>
         # this makes the optimization better at the cost of linking being REALLY slow

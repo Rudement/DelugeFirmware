@@ -81,6 +81,21 @@ static void SetupSongTailsSetting(RuntimeFeatureSetting& setting, deluge::l10n::
 	};
 }
 
+// Altered notes (A1, George's request Dec 21 2026): Off (stock) / Yellow / Pale. 0 and 1 are the old switch's Off and
+// On, so a settings file saved before this reads as Off or Yellow unchanged.
+static void SetupAlteredNotesSetting(RuntimeFeatureSetting& setting, deluge::l10n::String displayName,
+                                     std::string_view xmlName, uint32_t def) {
+	setting.displayName = displayName;
+	setting.xmlName = xmlName;
+	setting.value = def;
+
+	setting.options = {
+	    {.displayName = display->haveOLED() ? "Off" : "OFF", .value = kAlteredNotesOff},
+	    {.displayName = display->haveOLED() ? "Yellow" : "YELW", .value = kAlteredNotesYellow},
+	    {.displayName = display->haveOLED() ? "Pale" : "PALE", .value = kAlteredNotesPale},
+	};
+}
+
 static void SetupSyncScalingActionSetting(RuntimeFeatureSetting& setting, deluge::l10n::String displayName,
                                           std::string_view xmlName, RuntimeFeatureStateSyncScalingAction def) {
 	setting.displayName = displayName;
@@ -450,11 +465,12 @@ void RuntimeFeatureSettings::init() {
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::TrackEdit], STRING_FOR_COMMUNITY_FEATURE_TRACK_EDIT,
 	                  "trackEdit", RuntimeFeatureStateToggle::On);
 
-	// AlteredNoteShading -- in clip view, notes whose probability or iterance has been changed show yellow on
-	// the grid, as they do in the Note Editor. Ships On. Off: they show yellow only inside the Note Editor, as
-	// stock (fix #30).
-	SetupOnOffSetting(settings[RuntimeFeatureSettingType::AlteredNoteShading], STRING_FOR_COMMUNITY_FEATURE_ALTERED_NOTES,
-	                  "alteredNotes", RuntimeFeatureStateToggle::On);
+	// AlteredNoteShading -- in clip view, how notes whose probability or iterance has been changed show on the grid.
+	// Yellow (ships): the Note Editor's yellow, at full brightness. Pale: half way toward grey, so the note looks one
+	// shade paler and still shows its velocity (the original Sep 2026 shading). Off: yellow only inside the Note
+	// Editor, as stock (fix #30). A1, Dec 21 2026.
+	SetupAlteredNotesSetting(settings[RuntimeFeatureSettingType::AlteredNoteShading],
+	                         STRING_FOR_COMMUNITY_FEATURE_ALTERED_NOTES, "alteredNotes", kAlteredNotesYellow);
 
 	// KitRowSolo -- in a kit, hold the horizontal (<>) encoder pressed and press a row's mute pad to solo that row
 	// (clip view and automation view). Ships On. Off: that press mutes/unmutes the row, as stock. A row still
@@ -553,6 +569,8 @@ void RuntimeFeatureSettings::readSettingsFromFile() {
 
 	// Hold to Loop is withheld the same way (hidden switch, code kept). A card that had Hold Loop Pad On stays Off.
 	settings[RuntimeFeatureSettingType::HoldLoopPad].value = RuntimeFeatureStateToggle::Off;
+	// Elixir Drums is withheld from the public build the same way: hidden switch, code kept, always Off.
+	settings[RuntimeFeatureSettingType::EnableElixirDrums].value = RuntimeFeatureStateToggle::Off;
 }
 
 void RuntimeFeatureSettings::writeSettingsToFile() {

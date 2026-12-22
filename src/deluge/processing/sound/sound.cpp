@@ -1713,7 +1713,6 @@ void Sound::noteOn(ModelStackWithThreeMainThings* modelStack, ArpeggiatorBase* a
 	// These will get left here even after the note has long gone (for sequenced notes anyway), but I can't actually
 	// find any negative consequence of this, or need to ever remove them en masse.
 	arpeggiator->noteOn(arpSettings, noteCodePreArp, velocity, &instruction, fromMIDIChannel, mpeValues);
-	const bool arpGaveNoOffs = instruction.noteCodeOffPostArp[0] == ARP_NOTE_NONE;
 
 	// Note-event seam. Runs after the arp and before the dispatch, arp on or off - the arp passes through
 	// when mode == OFF, so this fires either way with no extra plumbing. A note-mapping effect needs only
@@ -1722,11 +1721,11 @@ void Sound::noteOn(ModelStackWithThreeMainThings* modelStack, ArpeggiatorBase* a
 
 	// Fix #31: a note-off the MIDI FX chain added (Gate Time releasing an earlier held note of the same pitch) goes
 	// out to SOUND > MIDI > CHANNEL before the note-on - gear that stacks same-key note-ons kept the extra note on.
-	// The Deluge's own voices are left exactly as they were: they never stacked a stuck note, and legato depends on
-	// the held voice staying on.
-	if (arpGaveNoOffs) {
-		sendMidiOutNoteOffs(modelStackWithSoundFlags, instruction);
-	}
+	// Since 1.3.1 (#5255) the arp can also return a note-off here, for a note that is already sounding (auditioned
+	// while the sequencer plays it); it goes out to MIDI the same way, so note-ons and note-offs stay paired. The
+	// Deluge's own voices are left exactly as they were: they never stacked a stuck note, and legato depends on the
+	// held voice staying on.
+	sendMidiOutNoteOffs(modelStackWithSoundFlags, instruction);
 	if (!keepNote) {
 		return;
 	}
@@ -2936,7 +2935,10 @@ void Sound::render(ModelStackWithThreeMainThings* modelStack, std::span<StereoSa
 			q31_t* const searEnd = searStart + (sound_stereo.size() * 2);
 			const q31_t searTone =
 			    dsp::searToneFromUnpatched(paramManager->getUnpatchedParamSet()->getValue(params::UNPATCHED_SEAR_TONE));
-			const q31_t searDrive = searAnyVoiceHeld ? searDriveThisBlock : searDriveReleasing;
+			// Review R6: with the Sear switch Off it is not heard, as on stock - drive 0 lets its crossfade fade it out.
+			const q31_t searDrive = !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnableSear) ? 0
+			                        : searAnyVoiceHeld                                                ? searDriveThisBlock
+			                                                                                          : searDriveReleasing;
 			dsp::searProcessStereo(searStart, searEnd, searDrive, searTone, searLevel, searChannels.data(),
 			                       &searToneState[0], &searToneState[1], sear_dry);
 		}
@@ -3586,6 +3588,22 @@ void Sound::setNumUnison(int32_t newNum, ModelStackWithSoundFlags* modelStack) {
 
 	// Effective volume has changed. Need to pass that change onto Voices
 	for (const ActiveVoice& voice : voices_) {
+		// Parts from oldNum up weren't set up by this Voice's note-on, so their state is stale or uninitialised (the
+		// count can also jump by more than one, e.g. with affect-entire on a kit). Start them like the last existing
+		// part. Samples and DX7 need per-part resources (a VoiceSample, a DxVoice) that the part doesn't have, so
+		// they start inactive - samples are set up below, a DX7 part sounds from the next note.
+		for (int32_t u = std::max(oldNum, 1_i32); u < newNum; u++) {
+			for (int32_t s = 0; s < kNumSources; s++) {
+				VoiceUnisonPartSource& newPart = voice->unisonParts[u].sources[s];
+				VoiceUnisonPartSource const& oldPart = voice->unisonParts[oldNum - 1].sources[s];
+				bool needsOwnResources = sources[s].oscType == OscType::SAMPLE || sources[s].oscType == OscType::DX7;
+				newPart.active = oldPart.active && !needsOwnResources;
+				newPart.oscPos = oldPart.oscPos;
+				newPart.phaseIncrementStoredValue = oldPart.phaseIncrementStoredValue;
+				newPart.carrierFeedback = oldPart.carrierFeedback;
+			}
+		}
+
 		if (synthMode == SynthMode::SUBTRACTIVE) {
 			for (int32_t s = 0; s < kNumSources; s++) {
 				bool sourceEverActive = modelStack->checkSourceEverActive(s);
@@ -3593,19 +3611,15 @@ void Sound::setNumUnison(int32_t newNum, ModelStackWithSoundFlags* modelStack) {
 				if (sourceEverActive && synthMode != SynthMode::FM && sources[s].oscType == OscType::SAMPLE
 				    && voice->guides[s].audioFileHolder && voice->guides[s].audioFileHolder->audioFile) {
 
-					// For samples, set the current play pos for the new unison part, if num unison went up
-					if (newNum > oldNum) {
+					// For samples, set the current play pos for each new unison part, if num unison went up
+					for (int32_t u = std::max(oldNum, 1_i32); u < newNum; u++) {
 
-						VoiceUnisonPartSource* newPart = &voice->unisonParts[oldNum].sources[s];
+						VoiceUnisonPartSource* newPart = &voice->unisonParts[u].sources[s];
 						VoiceUnisonPartSource* oldPart = &voice->unisonParts[oldNum - 1].sources[s];
 
 						newPart->active = oldPart->active;
 
 						if (newPart->active) {
-							newPart->oscPos = oldPart->oscPos;
-							newPart->phaseIncrementStoredValue = oldPart->phaseIncrementStoredValue;
-							newPart->carrierFeedback = oldPart->carrierFeedback;
-
 							newPart->voiceSample = AudioEngine::solicitVoiceSample();
 							if (newPart->voiceSample == nullptr) {
 								newPart->active = false;
@@ -3632,9 +3646,11 @@ void Sound::setNumUnison(int32_t newNum, ModelStackWithSoundFlags* modelStack) {
 							// TODO: should really check success of that...
 						}
 					}
-					else if (newNum < oldNum) {
+
+					// Release the removed parts' samples, if num unison went down
+					for (int32_t u = newNum; u < oldNum; u++) {
 						for (int32_t l = 0; l < kNumClustersLoadedAhead; l++) {
-							voice->unisonParts[newNum].sources[s].unassign(false);
+							voice->unisonParts[u].sources[s].unassign(false);
 						}
 					}
 				}

@@ -142,6 +142,13 @@ public:
 	// public so instrument clip view can access it
 	void initParameterSelection(bool updateDisplay = true);
 	bool onArrangerView;
+	// The clip whose parameters the view edits, or none in the arranger's, which edits the song's: there the song may
+	// have no current clip at all, e.g. once the clip last entered is deleted.
+	Clip* getEditedClip();
+	// The edited clip's output, or none with no clip.
+	static Output* getEditedOutput(Clip* clip);
+	// The edited output's kind, or NONE with no output, for the song's parameters.
+	static OutputType getEditedOutputType(Output* output);
 
 	// public so uiTimerManager and editor layouts can access it
 	void blinkInterpolationShortcut();
@@ -176,6 +183,7 @@ public:
 	bool isNoteVelocityEditorShortcut(int32_t x, int32_t y);
 
 private:
+	void endAutomationEditPadPresses();
 	// button action functions
 	void handleSessionButtonAction(Clip* clip, bool on);
 	void handleKeyboardButtonAction(bool on);
@@ -237,6 +245,7 @@ private:
 	bool selectPatchCable(int32_t offset, Clip* clip);
 	bool selectPatchCableAtIndex(Clip* clip, PatchCableSet* set, int32_t patchCableIndex, bool& foundCurrentPatchCable);
 	void selectMIDICC(int32_t offset, Clip* clip);
+	void selectExpressionParam(int32_t offset, Clip* clip);
 	int32_t getNextSelectedParamArrayPosition(int32_t offset, int32_t lastSelectedParamArrayPosition,
 	                                          int32_t numParams);
 	void getLastSelectedNonGlobalParamArrayPosition(Clip* clip);

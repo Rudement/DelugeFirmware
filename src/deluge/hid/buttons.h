@@ -26,6 +26,9 @@ namespace Buttons {
 ActionResult buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine);
 void commandToggleShift(bool on);
 bool isButtonPressed(deluge::hid::Button b);
+/// #35: if b has been registered as held for longer than `samples`, forget it (its release was never received) and
+/// return true. Used only where a held SYNTH / KIT / MIDI / CV blocks LOAD.
+bool releaseIfHeldLongerThan(deluge::hid::Button b, uint32_t samples);
 bool isAnyOfButtonsPressed(std::initializer_list<deluge::hid::Button> buttons);
 bool isShiftButtonPressed();
 bool isShiftStuck();

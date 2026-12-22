@@ -154,6 +154,30 @@ loopRemixMapping(const deluge::modulation::midi_fx::loop_remix::Slot& slot, bool
 	    || !deluge::modulation::midi_fx::masterSwitchOn()) {
 		return lr::Mapping{pos, 2147483647, -1, false, false};
 	}
+	// Review MFX-5: the slice grid is worked out at 48 ticks to a quarter note (lr::kBarTicks = 192 to a bar), but a
+	// song's resolution can be finer or coarser - the factory default is 96 to a quarter, so slices, bars and the
+	// Fill came out half the size set. Work in the 48-to-a-quarter grid and scale back.
+	constexpr int32_t kNoEnd = 2147483647;
+	const int32_t barLength = (currentSong != nullptr) ? static_cast<int32_t>(currentSong->getBarLength()) : lr::kBarTicks;
+	if (barLength > lr::kBarTicks && barLength % lr::kBarTicks == 0) {
+		const int32_t f = barLength / lr::kBarTicks;
+		const int32_t rem = pos % f;
+		lr::Mapping m = lr::map(pos / f, effectiveLength / f, live);
+		m.pos = m.pos * f + rem;
+		if (m.ticksTilSliceEnd != kNoEnd) {
+			m.ticksTilSliceEnd = m.ticksTilSliceEnd * f - rem;
+		}
+		return m;
+	}
+	if (barLength > 0 && barLength < lr::kBarTicks && lr::kBarTicks % barLength == 0) {
+		const int32_t f = lr::kBarTicks / barLength;
+		lr::Mapping m = lr::map(pos * f, effectiveLength * f, live);
+		m.pos /= f;
+		if (m.ticksTilSliceEnd != kNoEnd) {
+			m.ticksTilSliceEnd = std::max<int32_t>(1, (m.ticksTilSliceEnd + f - 1) / f);
+		}
+		return m;
+	}
 	return lr::map(pos, effectiveLength, live);
 }
 
@@ -780,7 +804,11 @@ addNewNote:
 					newLength = note->length + squareStart + squareWidth - noteEnd;
 				}
 
+				// When wrap-editing, complexSetNoteLength() rebuilds the note array and can free the old one, so find
+				// the note again by its position (which doesn't change) rather than keep the old pointer.
+				int32_t notePos = note->pos;
 				complexSetNoteLength(note, newLength, modelStack, action);
+				note = notes.getElement(notes.search(notePos, GREATER_OR_EQUAL));
 
 				*firstNote = *lastNote = note;
 
@@ -2025,6 +2053,8 @@ Error NoteRow::changeNotesAcrossAllScreens(int32_t editPos, ModelStackWithNoteRo
 	}
 
 	uint32_t wrapEditLevel = ((InstrumentClip*)modelStack->getTimelineCounter())->getWrapEditLevel();
+	// Start from the first screen, so copies on screens before editPos's get the change too
+	editPos = (uint32_t)editPos % wrapEditLevel;
 
 	int32_t numScreens = (uint32_t)(modelStack->getLoopLength() - 1) / wrapEditLevel + 1;
 
@@ -2294,10 +2324,21 @@ void NoteRow::renderRow(TimelineView* editorScreen, RGB rowColour, RGB rowTailCo
 				// Editor uses (upstream 1.3 RC), so an altered step looks the same on the grid as it does in there.
 				// Fill is left out: outside Fill mode it has no effect, and in Fill mode it has its own colours above.
 				// Altered notes switch Off: stock, yellow only inside the Note Editor (fix #30).
-				else if (drewNote && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::AlteredNoteShading)
+				else if (drewNote
+				         && runtimeFeatureSettings.get(RuntimeFeatureSettingType::AlteredNoteShading) != kAlteredNotesOff
 				         && (note->getProbability() != kNumProbabilityValues
 				             || note->getIterance() != kDefaultIteranceValue)) {
-					pixel = deluge::gui::colours::yellow;
+					if (runtimeFeatureSettings.get(RuntimeFeatureSettingType::AlteredNoteShading) == kAlteredNotesPale) {
+						// Pale (A1): blend half way toward a grey at the pixel's own peak brightness, so the pad looks
+						// one shade paler but velocity, shown as brightness, still reads (the Sep 2026 shading).
+						constexpr uint32_t kAlteredWhitenWeight = 32768; // 50% of 65536
+						uint8_t peak = std::max({pixel.r, pixel.g, pixel.b});
+						pixel = RGB::blend2(pixel, RGB::monochrome(peak), 65536 - kAlteredWhitenWeight,
+						                    kAlteredWhitenWeight);
+					}
+					else {
+						pixel = deluge::gui::colours::yellow;
+					}
 				}
 			}
 		}
@@ -2689,7 +2730,10 @@ stopNote:
 				    && !thisNote->isDrone(effectiveLength) && deluge::modulation::midi_fx::masterSwitchOn()) {
 					const int32_t spreadLength = deluge::modulation::midi_fx::spread::gateLength(
 					    spicedLength, clip->spreadGate, modelStack->noteRowId, thisNote->pos);
-					int32_t maxLength = spreadLength;
+					// Review MFX-3: a row's only note is its own neighbour - it starts again at the same spot next
+					// loop - so it may fill the loop but not run past its own next attack.
+					int32_t maxLength = (notes.getNumElements() == 1) ? std::min(spreadLength, effectiveLength)
+					                                                  : spreadLength;
 					if (const int32_t numNotes = notes.getNumElements(); numNotes > 1) {
 						if (!playingReversedNow) {
 							int32_t gap = notes.getElement(i + 1 == numNotes ? 0 : i + 1)->pos - thisNote->pos;
@@ -3681,8 +3725,11 @@ bool NoteRow::generateRepeats(ModelStackWithNoteRow* modelStack, uint32_t oldLoo
 	// Go through each Note within the original length
 	for (int32_t i = 0; i < numNotesBefore; i++) {
 		Note* note = notes.getElement(i);
+		// Copy what we need: the loop below can delete this note from the array (when its first repeat fails its
+		// iterance), after which `note` points at a different note or at memory the array no longer uses
 		Iterance iterance = note->iterance;
 		int32_t pos = note->pos;
+		int32_t noteLength = note->length;
 
 		// If it's iteration dependent
 		if (iterance != kDefaultIteranceValue) {
@@ -3705,7 +3752,7 @@ bool NoteRow::generateRepeats(ModelStackWithNoteRow* modelStack, uint32_t oldLoo
 				if (pingponging && (whichRepeatTotal & 1)) {
 					thisRepeatedNotePos = -thisRepeatedNotePos;
 					if (noteTailsAllowed) {
-						thisRepeatedNotePos += (oldLoopLength - note->length);
+						thisRepeatedNotePos += (oldLoopLength - noteLength);
 						if (thisRepeatedNotePos < 0) {
 							thisRepeatedNotePos =
 							    oldLoopLength
@@ -3808,9 +3855,21 @@ next:
 	return true;
 }
 
+void NoteRow::fadeOutEndlessElixir() {
+	if (drum != nullptr && drum->type == DrumType::SOUND) {
+		static_cast<SoundDrum*>(drum)->fadeOutEndlessElixirVoices();
+	}
+}
+
 void NoteRow::toggleMute(ModelStackWithNoteRow* modelStack, bool clipIsActiveAndPlaybackIsOn) {
 	bool wasSilent = isSilent();
 	muted = !muted;
+
+	// Review ELX-1 (George: yes): an endless Elixir hit (Attack or Decay 127) ignores note-offs, so muting its row
+	// didn't silence it. It fades out now, playing or stopped, like it does on clip mute and Stop (fix #29).
+	if (!wasSilent && isSilent()) {
+		fadeOutEndlessElixir();
+	}
 
 	// While a kit row solo is active, a mute change may not change what is heard - only act if it does
 	if (clipIsActiveAndPlaybackIsOn && wasSilent != isSilent()) {
@@ -3867,6 +3926,10 @@ void NoteRow::resumePlayback(ModelStackWithNoteRow* modelStack, bool clipMayMake
 // TODO: make this compatible with reverse playback
 void NoteRow::silentlyResumePlayback(ModelStackWithNoteRow* modelStack) {
 	grooveTarget_ = -1;
+
+	if (!notes.getNumElements()) {
+		return; // No notes, so the play-pos can't be inside one (and the lookup below would have no element)
+	}
 
 	int32_t effectiveCurrentPos = modelStack->getLastProcessedPos(); // Why did we not opt for the "actual" one?
 
@@ -4938,7 +5001,8 @@ Error NoteRow::appendNoteRow(ModelStackWithNoteRow* thisModelStack, ModelStackWi
 	}
 
 	// Deal with single droning note case - but don't do this for samples in CUT or STRETCH mode
-	if (numToInsert == 1 && notes.getElement(0)->length == otherNoteRowLength) {
+	// (This row can be empty - then there's no note of ours to extend, so take the normal path)
+	if (numToInsert == 1 && notes.getNumElements() && notes.getElement(0)->length == otherNoteRowLength) {
 		Sound* sound = nullptr;
 		ParamManagerForTimeline* paramManagerNow = nullptr;
 

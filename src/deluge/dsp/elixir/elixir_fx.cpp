@@ -168,7 +168,9 @@ inline float lerpFma(float a, float b, float t) {
 inline float diode(float in) {
 	in = clampF(in, -1.f, 1.f);
 	const auto index = static_cast<float>((in + 1.f) * 128.); // float index = (in+1.f) * 128.;
-	const auto itg = static_cast<uint16_t>(static_cast<int16_t>(index));
+	// Review ELX-4: at exactly +1.0 the index is 256 and itg + 1 read one past the 257-entry table. Capping at 255
+	// gives the same output (frac becomes 1.0, so the result is kDiodeTable[256]).
+	const auto itg = std::min<uint16_t>(static_cast<uint16_t>(static_cast<int16_t>(index)), 255);
 	const float frac = index - itg;
 	return lerpFma(kDiodeTable[itg], kDiodeTable[itg + 1], frac);
 }
@@ -348,6 +350,11 @@ void FxBus::apply(const FxSettings& s) {
 			d.switchDir = -1;
 		}
 		else {
+			// Review ELX-3: a fade still pending from before the delay stopped would otherwise resume when Delay comes
+			// back and switch to that older type. Clear it: the type picked now is the one that plays.
+			d.switchDir = 0;
+			d.switchPos = kTypeSwitchFade;
+			d.pendingType = s.delayType;
 			switchDelayTypeNow(s.delayType);
 		}
 	}

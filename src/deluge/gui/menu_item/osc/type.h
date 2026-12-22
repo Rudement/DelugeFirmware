@@ -40,6 +40,7 @@ extern gui::menu_item::Submenu plaitsMenu;
 namespace deluge::gui::menu_item::osc {
 class Type final : public Selection, public FormattedTitle {
 public:
+	bool knobLayerAllowed() override { return false; } // rebuilds the sound: not from the E16
 	Type(l10n::String name, l10n::String title_format_str, uint8_t source_id)
 	    : Selection(name), FormattedTitle(title_format_str, source_id + 1), sourceId_{source_id} {};
 	void beginSession(MenuItem* navigatedBackwardFrom) override { Selection::beginSession(navigatedBackwardFrom); }

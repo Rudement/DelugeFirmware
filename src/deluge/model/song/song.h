@@ -366,7 +366,7 @@ public:
 	void resumeClipsClonedForArrangementRecording();
 	void setParamsInAutomationMode(bool newState);
 	bool shouldOldOutputBeReplaced(Clip* clip, Availability* availabilityRequirement = nullptr);
-	Output* navigateThroughPresetsForInstrument(Output* output, int32_t offset);
+	Output* navigateThroughPresetsForInstrument(Output* output, int32_t offset, Clip* displayClip = nullptr);
 	void instrumentSwapped(Instrument* newInstrument);
 	Instrument* changeOutputType(Instrument* oldInstrument, OutputType newOutputType);
 	AudioOutput* getFirstAudioOutput();
@@ -504,3 +504,6 @@ private:
 
 extern Song* currentSong;
 extern Song* preLoadedSong;
+// preLoadedSong is published while it is still being built (code that runs during loading looks at it), so a swap to it
+// must also wait for this, which the loader sets once the Song is complete. Cleared by doSongSwap().
+extern bool preLoadedSongIsComplete;
